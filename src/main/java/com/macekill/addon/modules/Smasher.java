@@ -406,7 +406,11 @@ public class Smasher extends Module {
         double ty = target.getY();
         Vec3d drop = column != null ? column : findDropColumn(target, height);
         double tx = drop.x, tz = drop.z, attackY = drop.y;
-        double tpY = Math.min(ty + height, Combat.worldTop(mc) - 1);
+        // CAVE/UNDERGROUND-SAFE: requested ascent is ty+height, but clamped to the highest
+        // clear contiguous-air Y in the attack column below any ceiling/roof (never inside
+        // rock, which the server rejects -> lost fall). In open sky this is ty+height.
+        double requestedTop = Math.min(ty + height, Combat.worldTop(mc) - 1);
+        double tpY = highestClearY(tx, tz, attackY, requestedTop);
 
         if (rotate.get()) {
             float yaw = getYawTo(target);
@@ -431,7 +435,8 @@ public class Smasher extends Module {
         // - The DESCENT is stepped down in <= moveDistance increments; block-intersecting
         //   steps skip thin roofs / pass thick rock in-cap so the fall is preserved.
         Vec3d start = new Vec3d(mc.player.getX(), mc.player.getY(), mc.player.getZ());
-        stepMove(start, new Vec3d(tx, tpY, tz));
+        stepMove(start, new Vec3d(tx, attackY, tz));
+        stepMove(new Vec3d(tx, attackY, tz), new Vec3d(tx, tpY, tz));
         stepMoveDown(tx, tpY, attackY, tz);
         lastSentX = tx;
         lastSentY = attackY;
@@ -474,14 +479,10 @@ public class Smasher extends Module {
             if (next < toY) next = toY;
             if (hitboxBlocked(x, next, z)) {
                 double clear = firstClearBelow(x, next, z, toY);
-                if (clear > toY && (y - clear) <= step + 1e-6) {
-                    y = clear; // thin roof: skip past it, still one in-cap packet
-                } else {
-                    y = next; // thick rock: straight through, in-cap
-                }
-            } else {
-                y = next;
+                if (clear >= toY) next = clear;  // stay in clear air; never emit in-rock
+                else break;
             }
+            y = next;
             mc.getNetworkHandler().sendPacket(
                     new PlayerMoveC2SPacket.PositionAndOnGround(x, y, z, false, false));
             lastSentX = x;
@@ -575,6 +576,22 @@ public class Smasher extends Module {
             return y;
         }
         return -1;
+    }
+
+    // Highest clear, contiguous-air Y in column (x,z) reachable from fromY upward without
+    // crossing a block, capped at maxY. In a cave/under a roof this is ceiling-minus-headroom;
+    // in open sky it is maxY. Never returns inside a block. (Totem BurstHeights relies on
+    // tpY=ty+h; in open space highestClearY returns exactly ty+h, unchanged.)
+    private double highestClearY(double x, double z, double fromY, double maxY) {
+        double limit = Math.max(fromY, maxY);
+        double best = fromY;
+        for (double cy = fromY; cy <= limit + 1e-6; cy += 0.5) {
+            double probe = Math.min(cy, limit);
+            if (hitboxBlocked(x, probe, z)) break;   // ceiling / rock above: stop below it
+            best = probe;
+            if (probe >= limit - 1e-6) break;
+        }
+        return best;
     }
 
     private void sendAttack(LivingEntity target) {
