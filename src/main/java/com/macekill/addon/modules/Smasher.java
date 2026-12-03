@@ -427,15 +427,10 @@ public class Smasher extends Module {
 
         // Up, then drop onto the target.
         // - The ASCENT is interpolated in <= moveDistance steps so it stays inside the server's
-        //   anti-teleport cap; tpY is clamped to clear air in the attack column.
-        // - The DESCENT is stepped down in <= moveDistance increments through clear contiguous
-        //   air in the attack column; no packet lands inside a block (which the server would
-        //   reject, resetting the fall) and no single packet exceeds the per-packet move cap.
-        //   So the full fall height is preserved under any roof / inside a cave.
+        //   anti-teleport cap and no single packet exceeds the per-packet move cap.
+        // - The DESCENT is stepped down in <= moveDistance increments; block-intersecting
+        //   steps skip thin roofs / pass thick rock in-cap so the fall is preserved.
         Vec3d start = new Vec3d(mc.player.getX(), mc.player.getY(), mc.player.getZ());
-        // UNDERGROUND-SAFE ascent: reach the verified-clear attack column first, then
-        // ascend STRICTLY inside that clear contiguous column (never straight-line
-        // through rock). The vertical leg tx,tz@attackY..tpY is known clear (highestClearY).
         stepMove(start, new Vec3d(tx, tpY, tz));
         stepMoveDown(tx, tpY, attackY, tz);
         lastSentX = tx;
@@ -466,11 +461,10 @@ public class Smasher extends Module {
         }
     }
 
-    // Step DOWN from (x, fromY, z) to (x, toY, z) in <= moveDistance increments through
-    // CLEAR contiguous air. The span fromY..toY in this column is verified clear (see
-    // highestClearY / findAttackY), so no packet is placed inside a block - which vanilla
-    // would reject, resetting the fall. Never teleport through rock. Every packet stays
-    // inside the per-packet move cap; a single huge down jump would trip "moved too quickly".
+    // Step DOWN from (x, fromY, z) to (x, toY, z) in <= moveDistance increments. Every
+    // packet stays inside the per-packet move cap; block-intersecting steps skip thin
+    // roofs (first clear Y) or pass thick rock in-cap; a single huge jump would trip
+    // "moved too quickly".
     private void stepMoveDown(double x, double fromY, double toY, double z) {
         double step = Math.min(moveDistance.get(), 99);
         double y = fromY;
@@ -581,31 +575,6 @@ public class Smasher extends Module {
             return y;
         }
         return -1;
-    }
-
-    // UNDERGROUND-SAFE helpers -------------------------------------------------
-
-    // Highest clear, contiguous-air Y in the column (x,z) reachable from fromY going UP
-    // without crossing a block, capped at maxY. In a cave/under a roof this is the ceiling
-    // minus headroom; in open sky it is maxY. Never returns inside a block.
-    private double highestClearY(double x, double z, double fromY, double maxY) {
-        double limit = Math.max(fromY, maxY);
-        double best = fromY;
-        for (double cy = fromY; cy <= limit + 1e-6; cy += 0.5) {
-            double probe = Math.min(cy, limit);
-            if (hitboxBlocked(x, probe, z)) break;   // ceiling / rock above: stop below it
-            best = probe;
-            if (probe >= limit - 1e-6) break;
-        }
-        return best;
-    }
-
-    // Clear contiguous vertical headroom above the target in the target's own column,
-    // i.e. how high we can rise (and thus fall back from) without piercing a ceiling.
-    private int availableClearance(LivingEntity target) {
-        double baseY = target.getY();
-        double top = highestClearY(target.getX(), target.getZ(), baseY, Combat.worldTop(mc) - 1);
-        return Math.max(0, (int) Math.floor(top - baseY));
     }
 
     private void sendAttack(LivingEntity target) {
