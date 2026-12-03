@@ -76,3 +76,28 @@ Lunge{`Direction(FromAbove)`,`Above Height(10)`,`Strength(1.5)`,`Pause Before Hi
   pitch −90, hold `useKey`, on full charge release + extra through-target move pkt
   (`strength-1 × 2` blocks).
 
+### Underground / inside caves
+
+Mace smash needs *server-side* `fallDistance > 1.5`, which only builds if every movement packet lands
+in **clear air** — vanilla and Paper **reject a packet whose hitbox would end up inside a block**
+(the server snaps you back and the accumulated fall is lost), and you cannot pierce rock with
+teleports. So "works underground" means *not assuming open sky*:
+
+- The drop column is chosen from blocks actually near the target (`findDropColumn`) and the final
+  attack position is a free hitbox inside attack reach — never `ty+1.1` blindly into a ceiling.
+- The **ascent height is clamped** to `highestClearY(...)`: the highest clear, contiguous-air block
+  in the attack column *below any ceiling/roof*, capped at the requested `ty+height`. Underground
+  we rise only into headroom that exists; we no longer aim `tpY` inside the ceiling.
+- The **descent** (`stepMoveDown`) steps down in `≤ Move Step` increments through clear contiguous
+  air in that column; it never emits an in-block packet and never teleports *through* rock.
+- **Totem burst `maxH`** uses `availableClearance(target)` (real clear space scanned in the target
+  column) instead of `worldTop - targetY`, so strictly-increasing burst heights under a roof stay
+  reachable and deal distinct damage.
+- Every movement packet stays inside the server per-packet move cap (`Move Step`), and on **26.3**
+  `PacketGuard` inserts `ServerboundClientTickEndPacket` before each position packet so the
+  tick-batching netcode doesn't kick.
+
+Caveat: a smash still needs *some* local clearance above the target to build fall distance; in a
+1-high slot it can't, and with reduced headroom underground the mace bonus is smaller than in open
+sky (it is capped by available clear space, which is the best vanilla permits).
+
