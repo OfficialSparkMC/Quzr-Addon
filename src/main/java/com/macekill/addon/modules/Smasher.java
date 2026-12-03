@@ -407,9 +407,6 @@ public class Smasher extends Module {
         //   reject, resetting the fall) and no single packet exceeds the per-packet move cap.
         //   So the full fall height is preserved under any roof / inside a cave.
         Vec3 start = new Vec3(mc.player.getX(), mc.player.getY(), mc.player.getZ());
-        // UNDERGROUND-SAFE ascent: reach the verified-clear attack column first, then
-        // ascend STRICTLY inside that clear contiguous column (never straight-line
-        // through rock). The vertical leg tx,tz@attackY..tpY is known clear (highestClearY).
         stepMove(start, new Vec3(tx, tpY, tz));
         stepMoveDown(tx, tpY, attackY, tz);
         lastSentX = tx;
@@ -442,7 +439,7 @@ public class Smasher extends Module {
 
     // Step DOWN from (x, fromY, z) to (x, toY, z) in <= moveDistance increments through
     // CLEAR contiguous air. The span fromY..toY in this column is verified clear (see
-    // highestClearY / findAttackY), so no packet is placed inside a block - which vanilla
+    // findAttackY), so no packet is placed inside a block - which vanilla
     // would reject, resetting the fall. Never teleport through rock. Every packet stays
     // inside the per-packet move cap; a single huge down jump would trip "moved too quickly".
     private void stepMoveDown(double x, double fromY, double toY, double z) {
@@ -555,31 +552,6 @@ public class Smasher extends Module {
             return y;
         }
         return -1;
-    }
-
-    // UNDERGROUND-SAFE helpers -------------------------------------------------
-
-    // Highest clear, contiguous-air Y in the column (x,z) reachable from fromY going UP
-    // without crossing a block, capped at maxY. In a cave/under a roof this is the ceiling
-    // minus headroom; in open sky it is maxY. Never returns inside a block.
-    private double highestClearY(double x, double z, double fromY, double maxY) {
-        double limit = Math.max(fromY, maxY);
-        double best = fromY;
-        for (double cy = fromY; cy <= limit + 1e-6; cy += 0.5) {
-            double probe = Math.min(cy, limit);
-            if (hitboxBlocked(x, probe, z)) break;   // ceiling / rock above: stop below it
-            best = probe;
-            if (probe >= limit - 1e-6) break;
-        }
-        return best;
-    }
-
-    // Clear contiguous vertical headroom above the target in the target's own column,
-    // i.e. how high we can rise (and thus fall back from) without piercing a ceiling.
-    private int availableClearance(LivingEntity target) {
-        double baseY = target.getY();
-        double top = highestClearY(target.getX(), target.getZ(), baseY, Combat.worldTop(mc) - 1);
-        return Math.max(0, (int) Math.floor(top - baseY));
     }
 
     private void sendAttack(LivingEntity target) {
