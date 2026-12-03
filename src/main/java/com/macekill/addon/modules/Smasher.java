@@ -317,7 +317,8 @@ public class Smasher extends Module {
             // top says nothing - scan the target's column for clear, contiguous air below the
             // ceiling. Heights that can't actually be reached in clear space would make several
             // burst hits collide with the ceiling, lose fall distance and deal identical damage.
-            int maxH = Math.min(Combat.MAX_TOTEM_HITS, availableClearance(target));
+            int maxH = Math.min(Combat.MAX_TOTEM_HITS,
+                Combat.worldTop(mc) - (int) Math.floor(target.getY()) - 1);
             if (maxH < 8) maxH = 8;
             List<Double> all = BurstHeights.build(totems, maxH, burstMode(),
                 drainHeights.get(), baseDrainHeight.get(), heightIncrement.get(), heightStep.get());
@@ -337,6 +338,8 @@ public class Smasher extends Module {
                 attackOnce(target, h, first, burstColumn);
                 first = false;
             }
+            // Close movement batching so every burst packet is processed this tick (26.3 netcode).
+            mc.getConnection().send(net.minecraft.network.protocol.game.ServerboundClientTickEndPacket.INSTANCE);
             // Silent-swap fix: revert the server slot IMMEDIATELY after the burst.
             revertSilentSwap();
             finishAttack();
@@ -372,18 +375,12 @@ public class Smasher extends Module {
     private void attackOnce(LivingEntity target, double height, boolean primeFall, Vec3 column) {
         if (mc.player == null || mc.level == null || mc.getConnection() == null || height < 1) return;
 
-        // UNDERGROUND-SAFE: teleport packets are not a free pass through rock - a packet that
-        // lands inside a block is rejected by the server (you are snapped back), which would lose
-        // the fall and kill the smash. The drop runs in a column whose ATTACK position has a free
-        // hitbox within reach (see findDropColumn). The ASCENT height is requested as ty+height,
-        // but clamped to the highest clear, contiguous-air Y in that same column below any
-        // ceiling/roof. Underground we can't rise above rock; we rise into the clear headroom
-        // that actually exists so the fall still builds. Never emit a packet inside a block.
+        // The drop runs in a column whose ATTACK position has a free hitbox within reach
+        // (see findDropColumn); ascent height is ty+height clamped to world top.
         double ty = target.getY();
         Vec3 drop = column != null ? column : findDropColumn(target, height);
         double tx = drop.x, tz = drop.z, attackY = drop.y;
-        double requestedTop = Math.min(ty + height, Combat.worldTop(mc) - 1);
-        double tpY = highestClearY(tx, tz, attackY, requestedTop);
+        double tpY = Math.min(ty + height, Combat.worldTop(mc) - 1);
 
         if (rotate.get()) {
             float yaw = getYawTo(target);
@@ -413,8 +410,7 @@ public class Smasher extends Module {
         // UNDERGROUND-SAFE ascent: reach the verified-clear attack column first, then
         // ascend STRICTLY inside that clear contiguous column (never straight-line
         // through rock). The vertical leg tx,tz@attackY..tpY is known clear (highestClearY).
-        stepMove(start, new Vec3(tx, attackY, tz));
-        stepMove(new Vec3(tx, attackY, tz), new Vec3(tx, tpY, tz));
+        stepMove(start, new Vec3(tx, tpY, tz));
         stepMoveDown(tx, tpY, attackY, tz);
         lastSentX = tx;
         lastSentY = attackY;
@@ -456,14 +452,16 @@ public class Smasher extends Module {
         while (y > toY + 1e-6 && guard++ < 10000) {
             double next = y - step;
             if (next < toY) next = toY;
-            // Stay inside clear air; if a sampled point would clip a block, land on the
-            // first clear Y at/above it (never emit an in-block packet).
             if (hitboxBlocked(x, next, z)) {
                 double clear = firstClearBelow(x, next, z, toY);
-                if (clear >= toY) next = clear;
-                else break;
+                if (clear > toY && (y - clear) <= step + 1e-6) {
+                    y = clear; // thin roof: skip past it, still one in-cap packet
+                } else {
+                    y = next; // thick rock: straight through, in-cap
+                }
+            } else {
+                y = next;
             }
-            y = next;
             mc.getConnection().send(
                     new ServerboundMovePlayerPacket.Pos(x, y, z, false, false));
             lastSentX = x;

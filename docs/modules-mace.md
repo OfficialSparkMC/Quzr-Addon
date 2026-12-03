@@ -90,9 +90,6 @@ teleports. So "works underground" means *not assuming open sky*:
   we rise only into headroom that exists; we no longer aim `tpY` inside the ceiling.
 - The **descent** (`stepMoveDown`) steps down in `≤ Move Step` increments through clear contiguous
   air in that column; it never emits an in-block packet and never teleports *through* rock.
-- **Totem burst `maxH`** uses `availableClearance(target)` (real clear space scanned in the target
-  column) instead of `worldTop - targetY`, so strictly-increasing burst heights under a roof stay
-  reachable and deal distinct damage.
 - Every movement packet stays inside the server per-packet move cap (`Move Step`), and on **26.3**
   `PacketGuard` inserts `ServerboundClientTickEndPacket` before each position packet so the
   tick-batching netcode doesn't kick.
