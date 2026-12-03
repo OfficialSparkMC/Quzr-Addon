@@ -71,13 +71,13 @@ public class Smasher extends Module {
 
     // ---- 攻击 ----
     private final Setting<Boolean> maxPower = sgExploit.add(new BoolSetting.Builder()
-            .name("Max Damage").description("Use max safe height (170) when on, set height when off")
+            .name("Max Damage").description("Use max safe height (300) when on, set height when off")
             .defaultValue(true).build()
     );
 
     private final Setting<Integer> fallHeight = sgExploit.add(new IntSetting.Builder()
             .name("Attack Height").description("Fall height (mace damage) used for the attack")
-            .defaultValue(170).min(1).max(170).sliderRange(1, 170)
+            .defaultValue(170).min(1).max(MAX_ATTACK_HEIGHT).sliderRange(1, MAX_ATTACK_HEIGHT)
             .visible(() -> !maxPower.get()).build()
     );
 
@@ -194,6 +194,8 @@ public class Smasher extends Module {
     private int silentRevertSlot = -1;
     private boolean noMaceWarned = false;
 
+    public static final int MAX_ATTACK_HEIGHT = 300;
+
     public Smasher() {
         super(MaceKillAddon.CATEGORY, "Smasher", "Mace totem-bypass smash triggered by your hit / an attack packet on a specific entity (no auto-TP)");
     }
@@ -308,7 +310,9 @@ public class Smasher extends Module {
             int totems = totemsToPop.get();
             if (detectTotem.get()) totems = Math.min(totems, countTotems(p));
 
-            totems = Math.min(totems + 3, Combat.MAX_TOTEM_HITS);
+            // Accurate count: exactly `totemsToPop` totems -> `totemsToPop` + 1 killing hits
+            // (BurstHeights appends one kill hit); nothing extra, capped at MAX_TOTEM_HITS.
+            totems = Math.min(totems, Combat.MAX_TOTEM_HITS);
             // AutoTotem re-equips between ticks, so the whole strictly-escalating hit list
             // MUST land in a single tick (one mace smash) or the target always survives.
             // We pierce any roof (world top is the only limit), so this works inside caves:
@@ -841,10 +845,10 @@ public class Smasher extends Module {
         // Mobs (sheep, cow, creeper, ...) are never totem-bypassed: pierce any roof and use the
         // full configured height so they die in a single hit, even in a cave.
         if (!(target instanceof Player)) {
-            return maxPower.get() ? 170 : Math.min(fallHeight.get(), 170);
+            return maxPower.get() ? MAX_ATTACK_HEIGHT : Math.min(fallHeight.get(), MAX_ATTACK_HEIGHT);
         }
-        if (maxPower.get()) return 170;
-        return Math.min(fallHeight.get(), 170);
+        if (maxPower.get()) return MAX_ATTACK_HEIGHT;
+        return Math.min(fallHeight.get(), MAX_ATTACK_HEIGHT);
     }
 
     // ==================== 旋转 ====================
