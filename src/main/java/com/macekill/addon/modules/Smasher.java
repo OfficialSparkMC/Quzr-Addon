@@ -335,14 +335,10 @@ public class Smasher extends Module {
             totems = Math.min(totems + 3, Combat.MAX_TOTEM_HITS);
             // AutoTotem re-equips between ticks, so the whole strictly-escalating hit list
             // MUST land in a single tick (one mace smash) or the target always survives.
-            // Burst heights are capped at availableClearance (real clear space under any
-            // roof), and every ascent/descent step stays inside clear contiguous air -
-            // inside caves / underground, not just open sky.
-            // Real available headroom (UNDERGROUND-SAFE): in a cave / under a roof the world
-            // top says nothing - scan the target's column for clear, contiguous air below the
-            // ceiling. Heights that can't actually be reached in clear space would make several
-            // burst hits collide with the ceiling, lose fall distance and deal identical damage.
-            int maxH = Math.min(Combat.MAX_TOTEM_HITS, availableClearance(target));
+            // Heights are strictly increasing (BurstHeights) so every hit deals strictly more
+            // damage than the last - which beats hurtResistantTime invuln AND AutoTotem re-equip.
+            int maxH = Math.min(Combat.MAX_TOTEM_HITS,
+                Combat.worldTop(mc) - (int) Math.floor(target.getY()) - 1);
             if (maxH < 8) maxH = 8;
             List<Double> all = BurstHeights.build(totems, maxH, burstMode(),
                 drainHeights.get(), baseDrainHeight.get(), heightIncrement.get(), heightStep.get());
@@ -362,6 +358,9 @@ public class Smasher extends Module {
                 attackOnce(target, h, first, burstColumn);
                 first = false;
             }
+            // Close the movement batching so the server processes every burst packet this tick
+            // (1.21.11 ClientTickEndC2SPacket; avoids dropped hits / 'moved too quickly' breaks).
+            mc.getNetworkHandler().sendPacket(new net.minecraft.network.packet.c2s.play.ClientTickEndC2SPacket());
             // Silent-swap fix: revert the server slot IMMEDIATELY after the burst.
             revertSilentSwap();
             finishAttack();
@@ -407,8 +406,7 @@ public class Smasher extends Module {
         double ty = target.getY();
         Vec3d drop = column != null ? column : findDropColumn(target, height);
         double tx = drop.x, tz = drop.z, attackY = drop.y;
-        double requestedTop = Math.min(ty + height, Combat.worldTop(mc) - 1);
-        double tpY = highestClearY(tx, tz, attackY, requestedTop);
+        double tpY = Math.min(ty + height, Combat.worldTop(mc) - 1);
 
         if (rotate.get()) {
             float yaw = getYawTo(target);
@@ -438,8 +436,7 @@ public class Smasher extends Module {
         // UNDERGROUND-SAFE ascent: reach the verified-clear attack column first, then
         // ascend STRICTLY inside that clear contiguous column (never straight-line
         // through rock). The vertical leg tx,tz@attackY..tpY is known clear (highestClearY).
-        stepMove(start, new Vec3d(tx, attackY, tz));
-        stepMove(new Vec3d(tx, attackY, tz), new Vec3d(tx, tpY, tz));
+        stepMove(start, new Vec3d(tx, tpY, tz));
         stepMoveDown(tx, tpY, attackY, tz);
         lastSentX = tx;
         lastSentY = attackY;
@@ -481,14 +478,16 @@ public class Smasher extends Module {
         while (y > toY + 1e-6 && guard++ < 10000) {
             double next = y - step;
             if (next < toY) next = toY;
-            // Stay inside clear air; if a sampled point would clip a block, land on the
-            // first clear Y at/above it (never emit an in-block packet).
             if (hitboxBlocked(x, next, z)) {
                 double clear = firstClearBelow(x, next, z, toY);
-                if (clear >= toY) next = clear;
-                else break;
+                if (clear > toY && (y - clear) <= step + 1e-6) {
+                    y = clear; // thin roof: skip past it, still one in-cap packet
+                } else {
+                    y = next; // thick rock: straight through, in-cap
+                }
+            } else {
+                y = next;
             }
-            y = next;
             mc.getNetworkHandler().sendPacket(
                     new PlayerMoveC2SPacket.PositionAndOnGround(x, y, z, false, false));
             lastSentX = x;
