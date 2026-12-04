@@ -359,9 +359,11 @@ public class Smasher extends Module {
             for (double h : all) {
                 attackOnce(target, h, first, burstColumn);
                 first = false;
+                // Send a tick-end after every hit so the server resets its move-packet
+                // counter and doesn't drop mid-burst hits ('moved too quickly').
+                mc.getNetworkHandler().sendPacket(new ClientTickEndC2SPacket());
             }
-            // Close the movement batching so the server processes every burst packet this tick
-            // (yarn ClientTickEndC2SPacket; avoids dropped hits / 'moved too quickly' breaks).
+            // Close the movement batching after the last hit as well.
             mc.getNetworkHandler().sendPacket(new ClientTickEndC2SPacket());
             // Silent-swap fix: revert the server slot IMMEDIATELY after the burst.
             revertSilentSwap();
@@ -918,7 +920,10 @@ public class Smasher extends Module {
     private int countTotems(PlayerEntity player) {
         int n = 0;
         PlayerInventory inv = player.getInventory();
-        for (int i = 0; i < inv.size(); i++) {
+        // Use inv.size() which covers all inventory slots (main + armor + offhand in Yarn 1.21.11).
+        // This catches totems held in off-hand as well as the main inventory.
+        int size = inv.size();
+        for (int i = 0; i < size; i++) {
             if (inv.getStack(i).getItem() == Items.TOTEM_OF_UNDYING) n++;
         }
         return n;
