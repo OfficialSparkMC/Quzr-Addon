@@ -450,6 +450,12 @@ public class Smasher extends Module {
         lastSentY = attackY;
         lastSentZ = tz;
 
+        // Build additional fall distance with micro-downward packets when headroom above
+        // the target is small (e.g. buried under blocks). Falls from attackY down toward
+        // target's feet in 0.05 block increments, accumulating server-side fallDistance
+        // without needing open sky above. Enough fall (>1.5) triggers mace smash bonus.
+        buildFallDistanceMicro(tx, tz, attackY, ty);
+
         sendAttack(target);
         // Close movement batching so the server processes every burst packet this tick
         // (1.21.11: avoids 'moved too quickly' drops when sending many move packets in one tick).
@@ -558,7 +564,7 @@ public class Smasher extends Module {
                 // How high can we rise in this column before hitting a ceiling?
                 double riseTop = highestClearY(ax, az, ay, topY);
                 double fall = riseTop - ay;
-                if (fall <= 0.0) continue; // no usable headroom
+                if (fall < 0.0) continue; // no usable headroom at all
                 if (fall > bestFall) {
                     bestFall = fall;
                     best = new Vec3d(ax, ay, az);
@@ -616,6 +622,28 @@ public class Smasher extends Module {
             if (probe >= limit - 1e-6) break;
         }
         return best;
+    }
+
+    // Send a burst of tiny downward packets to accumulate fallDistance when there's little
+    // or no headroom above the target (e.g. buried under blocks). Each packet moves down
+    // fallStep blocks; small steps avoid "moved wrongly" / in-block rejection. We stop at
+    // targetFeetY + fallFloor so we don't end up inside the target's hitbox.
+    private void buildFallDistanceMicro(double x, double z, double fromY, double targetFeetY) {
+        double fallStep = 0.05;
+        double fallFloor = targetFeetY + 0.1; // stop just above target's feet
+        double needed = 1.6 - (fromY - targetFeetY); // fall already built + needed
+        if (needed <= 0.0) return; // already have enough fall distance
+        int steps = (int) Math.ceil(needed / fallStep);
+        double curY = fromY;
+        for (int i = 1; i <= steps; i++) {
+            double nextY = curY - fallStep;
+            if (nextY < fallFloor) nextY = fallFloor; // don't go below target's feet
+            mc.getNetworkHandler().sendPacket(
+                    new PlayerMoveC2SPacket.PositionAndOnGround(x, nextY, z, false, false));
+            curY = nextY;
+            if (curY <= fallFloor) break;
+        }
+        lastSentY = curY;
     }
 
     private void sendAttack(LivingEntity target) {
