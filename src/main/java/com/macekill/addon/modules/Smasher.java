@@ -335,8 +335,11 @@ public class Smasher extends Module {
             for (double h : all) {
                 attackOnce(target, h, first, burstColumn);
                 first = false;
+                // Send a tick-end after every hit so the server resets its move-packet
+                // counter and doesn't drop mid-burst hits ('moved too quickly').
+                mc.getConnection().send(net.minecraft.network.protocol.game.ServerboundClientTickEndPacket.INSTANCE);
             }
-            // Close movement batching so every burst packet is processed this tick (26.3 netcode).
+            // Close movement batching after the last hit as well.
             mc.getConnection().send(net.minecraft.network.protocol.game.ServerboundClientTickEndPacket.INSTANCE);
             // Silent-swap fix: revert the server slot IMMEDIATELY after the burst.
             revertSilentSwap();
