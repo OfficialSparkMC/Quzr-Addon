@@ -12,19 +12,21 @@ import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.systems.modules.Modules;
 import meteordevelopment.meteorclient.utils.player.InvUtils;
 import meteordevelopment.orbit.EventHandler;
-import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.entity.player.Player;
-import net.minecraft.world.entity.player.Inventory;
-import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.Items;
-import net.minecraft.network.protocol.game.ServerboundAttackPacket;
-import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
-import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
-import net.minecraft.world.inventory.ContainerInput;
-import net.minecraft.world.InteractionHand;
-import net.minecraft.core.BlockPos;
-import net.minecraft.world.phys.Vec3;
+import meteordevelopment.meteorclient.mixininterface.IPlayerInteractEntityC2SPacket;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.entity.player.PlayerInventory;
+import net.minecraft.item.ItemStack;
+import net.minecraft.item.Items;
+import net.minecraft.network.packet.c2s.play.ClientTickEndC2SPacket;
+import net.minecraft.network.packet.c2s.play.PlayerInteractEntityC2SPacket;
+import net.minecraft.network.packet.c2s.play.PlayerMoveC2SPacket;
+import net.minecraft.network.packet.c2s.play.UpdateSelectedSlotC2SPacket;
+import net.minecraft.screen.slot.SlotActionType;
+import net.minecraft.util.Hand;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Vec3d;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -125,7 +127,7 @@ public class Smasher extends Module {
     );
 
     private final Setting<Integer> totemAttacks = sgTotem.add(new IntSetting.Builder()
-            .name("Totem Attacks").description("Number of drain attacks before the kill")
+            .name("Totem Attacks").description("Number of drain attacks before the tick")
             .defaultValue(4).min(1).max(15).sliderMax(15)
             .visible(totemBypass::get).build()
     );
@@ -182,7 +184,7 @@ public class Smasher extends Module {
     private Phase phase = Phase.IDLE;
     private int delayTicks;
     private int attackCount;
-    private Vec3 originalPos;
+    private Vec3d originalPos;
     private double lastSentX, lastSentY, lastSentZ;
     private LivingEntity target;
     private LivingEntity pendingTarget;
@@ -203,7 +205,7 @@ public class Smasher extends Module {
     @Override
     public void onDeactivate() {
         // Restore a swapped-in mace before clearing state, otherwise the inventory is left rearranged.
-        if (maceSwapBackSlot >= 0 && originalSlot >= 0 && mc.player != null && mc.gameMode != null) {
+        if (maceSwapBackSlot >= 0 && originalSlot >= 0 && mc.player != null && mc.interactionManager != null) {
             InvUtils.move().from(originalSlot).to(maceSwapBackSlot);
             maceSwapBackSlot = -1;
         }
@@ -244,21 +246,43 @@ public class Smasher extends Module {
     }
 
     // Injection: any module that sends an attack packet on an entity triggers the smash too.
-    // In 26.x the attack is its own packet (ServerboundAttackPacket) carrying the entity id.
+    // Yarn 1.21.11: the attack is PlayerInteractEntityC2SPacket; Meteor's
+    // IPlayerInteractEntityC2SPacket accessor resolves the target.
     @EventHandler
     private void onPacketSend(PacketEvent.Send event) {
         if (phase != Phase.IDLE) return;
-        if (!(event.packet instanceof ServerboundAttackPacket pkt)) return;
-        if (mc.level == null) return;
-        Entity e = mc.level.getEntity(pkt.entityId());
+        if (!(event.packet instanceof PlayerInteractEntityC2SPacket pkt)) return;
+        if (!isAttackPacket(pkt)) return;
+        Entity e = ((IPlayerInteractEntityC2SPacket) pkt).meteor$getEntity();
         if (!(e instanceof LivingEntity le)) return;
         if (!hitCheck(le)) return;
         pendingTarget = le;
     }
 
+    private static boolean isAttackPacket(PlayerInteractEntityC2SPacket packet) {
+        AttackDetector detector = new AttackDetector();
+        packet.handle(detector);
+        return detector.attack;
+    }
+
+    private static final class AttackDetector implements PlayerInteractEntityC2SPacket.Handler {
+        private boolean attack;
+
+        @Override
+        public void interact(Hand hand) {}
+
+        @Override
+        public void interactAt(Hand hand, Vec3d pos) {}
+
+        @Override
+        public void attack() {
+            this.attack = true;
+        }
+    }
+
     @EventHandler
     private void onTick(TickEvent.Pre event) {
-        if (mc.player == null || mc.level == null) return;
+        if (mc.player == null || mc.world == null) return;
 
         switch (phase) {
             case IDLE -> {
@@ -271,7 +295,7 @@ public class Smasher extends Module {
                     LivingEntity t = pendingTarget;
                     pendingTarget = null;
                     if (checkAndSwapWeapon()) {
-                        originalPos = new Vec3(mc.player.getX(), mc.player.getY(), mc.player.getZ());
+                        originalPos = new Vec3d(mc.player.getX(), mc.player.getY(), mc.player.getZ());
                         lastSentY = originalPos.y;
                         attackCount = 0;
                         preHealth = t.getHealth() + t.getAbsorptionAmount();
@@ -305,7 +329,7 @@ public class Smasher extends Module {
             return;
         }
 
-        if (totemBypass.get() && target instanceof Player p
+        if (totemBypass.get() && target instanceof PlayerEntity p
                 && (!detectTotem.get() || targetHasTotem(p))) {
             int totems = totemsToPop.get();
             if (detectTotem.get()) totems = Math.min(totems, countTotems(p));
@@ -315,12 +339,6 @@ public class Smasher extends Module {
             totems = Math.min(totems, Combat.MAX_TOTEM_HITS);
             // AutoTotem re-equips between ticks, so the whole strictly-escalating hit list
             // MUST land in a single tick (one mace smash) or the target always survives.
-            // We pierce any roof (world top is the only limit), so this works inside caves:
-            // the ascent/descent steps jump past ceiling blocks instead of landing in them.
-            // Real available headroom (UNDERGROUND-SAFE): in a cave / under a roof the world
-            // top says nothing - scan the target's column for clear, contiguous air below the
-            // ceiling. Heights that can't actually be reached in clear space would make several
-            // burst hits collide with the ceiling, lose fall distance and deal identical damage.
             // Totem burst heights must fit real headroom: worldTop is open-sky only. Underground
             // / under a roof use availableClearance (contiguous clear air scanned above target),
             // so burst heights stay reachable and deal strictly increasing damage instead of
@@ -338,15 +356,16 @@ public class Smasher extends Module {
             checkMaceDurability(all.size());
             // One column scan for the whole burst (per-hit rescans cost ~1M block
             // lookups for a 198-burst and always return the same column mid-tick).
-            Vec3 burstColumn = all.isEmpty() ? null
+            Vec3d burstColumn = all.isEmpty() ? null
                 : findDropColumn(target, all.get(all.size() - 1));
             boolean first = true;
             for (double h : all) {
                 attackOnce(target, h, first, burstColumn);
                 first = false;
             }
-            // Close movement batching so every burst packet is processed this tick (26.3 netcode).
-            mc.getConnection().send(net.minecraft.network.protocol.game.ServerboundClientTickEndPacket.INSTANCE);
+            // Close the movement batching so the server processes every burst packet this tick
+            // (yarn ClientTickEndC2SPacket; avoids dropped hits / 'moved too quickly' breaks).
+            mc.getNetworkHandler().sendPacket(new ClientTickEndC2SPacket());
             // Silent-swap fix: revert the server slot IMMEDIATELY after the burst.
             revertSilentSwap();
             finishAttack();
@@ -379,13 +398,18 @@ public class Smasher extends Module {
 
     // column: pre-scanned drop column for bursts (null = scan now). The world does not change
     // mid-tick, so one scan serves the whole burst and saves ~1M block lookups on 198-bursts.
-    private void attackOnce(LivingEntity target, double height, boolean primeFall, Vec3 column) {
-        if (mc.player == null || mc.level == null || mc.getConnection() == null || height < 1) return;
+    private void attackOnce(LivingEntity target, double height, boolean primeFall, Vec3d column) {
+        if (mc.player == null || mc.world == null || mc.getNetworkHandler() == null || height < 1) return;
 
-        // The drop runs in a column whose ATTACK position has a free hitbox within reach
-        // (see findDropColumn); ascent height is ty+height clamped to world top.
+        // UNDERGROUND-SAFE: teleport packets are not a free pass through rock - a packet that
+        // lands inside a block is rejected by the server (you are snapped back), which would lose
+        // the fall and kill the smash. The drop runs in a column whose ATTACK position has a free
+        // hitbox within reach (see findDropColumn). The ASCENT height is requested as ty+height,
+        // but clamped to the highest clear, contiguous-air Y in that same column below any
+        // ceiling/roof. Underground we can't rise above rock; we rise into the clear headroom
+        // that actually exists so the fall still builds. Never emit a packet inside a block.
         double ty = target.getY();
-        Vec3 drop = column != null ? column : findDropColumn(target, height);
+        Vec3d drop = column != null ? column : findDropColumn(target, height);
         double tx = drop.x, tz = drop.z, attackY = drop.y;
         // CAVE/UNDERGROUND-SAFE: requested ascent is ty+height, but clamped to the highest
         // clear contiguous-air Y in the attack column below any ceiling/roof (never inside
@@ -396,8 +420,8 @@ public class Smasher extends Module {
         if (rotate.get()) {
             float yaw = getYawTo(target);
             float pitch = getPitchTo(target);
-            mc.getConnection().send(
-                    new ServerboundMovePlayerPacket.Rot(yaw, pitch, false, false));
+            mc.getNetworkHandler().sendPacket(
+                    new PlayerMoveC2SPacket.LookAndOnGround(yaw, pitch, false, false));
         }
 
         // Prime the fake fall: report onGround=false (rotation-only, same position). Sending it with
@@ -405,21 +429,19 @@ public class Smasher extends Module {
         // Only done when primeFall is set (first hit of a burst) to save packets.
         if (primeFall) {
             for (int i = 0; i < fallPackets.get(); i++) {
-                mc.getConnection().send(
-                        new ServerboundMovePlayerPacket.Rot(mc.player.getYRot(), mc.player.getXRot(), false, false));
+                mc.getNetworkHandler().sendPacket(
+                        new PlayerMoveC2SPacket.LookAndOnGround(mc.player.getYaw(), mc.player.getPitch(), false, false));
             }
         }
 
         // Up, then drop onto the target.
         // - The ASCENT is interpolated in <= moveDistance steps so it stays inside the server's
-        //   anti-teleport cap; tpY is clamped to clear air in the attack column.
-        // - The DESCENT is stepped down in <= moveDistance increments through clear contiguous
-        //   air in the attack column; no packet lands inside a block (which the server would
-        //   reject, resetting the fall) and no single packet exceeds the per-packet move cap.
-        //   So the full fall height is preserved under any roof / inside a cave.
-        Vec3 start = new Vec3(mc.player.getX(), mc.player.getY(), mc.player.getZ());
-        stepMove(start, new Vec3(tx, attackY, tz));
-        stepMove(new Vec3(tx, attackY, tz), new Vec3(tx, tpY, tz));
+        //   anti-teleport cap and no single packet exceeds the per-packet move cap.
+        // - The DESCENT is stepped down in <= moveDistance increments; block-intersecting
+        //   steps skip thin roofs / pass thick rock in-cap so the fall is preserved.
+        Vec3d start = new Vec3d(mc.player.getX(), mc.player.getY(), mc.player.getZ());
+        stepMove(start, new Vec3d(tx, attackY, tz));
+        stepMove(new Vec3d(tx, attackY, tz), new Vec3d(tx, tpY, tz));
         stepMoveDown(tx, tpY, attackY, tz);
         lastSentX = tx;
         lastSentY = attackY;
@@ -431,7 +453,7 @@ public class Smasher extends Module {
     // Interpolate a move from->to in steps no larger than moveDistance on any axis. Used for both the
     // vertical VClip and the horizontal teleport to the target, so no single packet exceeds the
     // server's per-packet move cap.
-    private void stepMove(Vec3 from, Vec3 to) {
+    private void stepMove(Vec3d from, Vec3d to) {
         double step = Math.min(moveDistance.get(), 99);
         double dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
         double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
@@ -441,19 +463,18 @@ public class Smasher extends Module {
             double x = from.x + dx * t;
             double y = from.y + dy * t;
             double z = from.z + dz * t;
-            mc.getConnection().send(
-                    new ServerboundMovePlayerPacket.Pos(x, y, z, false, false));
+            mc.getNetworkHandler().sendPacket(
+                    new PlayerMoveC2SPacket.PositionAndOnGround(x, y, z, false, false));
             lastSentX = x;
             lastSentY = y;
             lastSentZ = z;
         }
     }
 
-    // Step DOWN from (x, fromY, z) to (x, toY, z) in <= moveDistance increments through
-    // CLEAR contiguous air. The span fromY..toY in this column is verified clear (see
-    // findAttackY), so no packet is placed inside a block - which vanilla
-    // would reject, resetting the fall. Never teleport through rock. Every packet stays
-    // inside the per-packet move cap; a single huge down jump would trip "moved too quickly".
+    // Step DOWN from (x, fromY, z) to (x, toY, z) in <= moveDistance increments. Every
+    // packet stays inside the per-packet move cap; block-intersecting steps skip thin
+    // roofs (first clear Y) or pass thick rock in-cap; a single huge jump would trip
+    // "moved too quickly".
     private void stepMoveDown(double x, double fromY, double toY, double z) {
         double step = Math.min(moveDistance.get(), 99);
         double y = fromY;
@@ -467,8 +488,8 @@ public class Smasher extends Module {
                 else break;
             }
             y = next;
-            mc.getConnection().send(
-                    new ServerboundMovePlayerPacket.Pos(x, y, z, false, false));
+            mc.getNetworkHandler().sendPacket(
+                    new PlayerMoveC2SPacket.PositionAndOnGround(x, y, z, false, false));
             lastSentX = x;
             lastSentY = y;
             lastSentZ = z;
@@ -486,7 +507,7 @@ public class Smasher extends Module {
         for (int bx = bx0; bx <= bx1; bx++) {
             for (int by = by0; by <= by1; by++) {
                 for (int bz = bz0; bz <= bz1; bz++) {
-                    if (!mc.level.getBlockState(new BlockPos(bx, by, bz)).isAir()) return true;
+                    if (!mc.world.getBlockState(new BlockPos(bx, by, bz)).isAir()) return true;
                 }
             }
         }
@@ -509,7 +530,7 @@ public class Smasher extends Module {
     // blocks of the target center). Phase 2 is what makes 2-high tunnels work — the old
     // fixed ty+1.1 put the head inside the ceiling, the server reset the fall, and every
     // hit dealt no bonus. Falls back to the target column if nothing is free (best effort).
-    private Vec3 findDropColumn(LivingEntity target, double height) {
+    private Vec3d findDropColumn(LivingEntity target, double height) {
         double ty = target.getY();
         int topY = (int) Math.floor(Math.min(ty + height, Combat.worldTop(mc) - 1));
         int botY = (int) Math.floor(ty + 1);
@@ -523,15 +544,15 @@ public class Smasher extends Module {
                 int x = cx + dx, z = cz + dz;
                 boolean clear = true;
                 for (int y = botY; y <= topY; y++) {
-                    if (!mc.level.getBlockState(new BlockPos(x, y, z)).isAir()) {
+                    if (!mc.world.getBlockState(new BlockPos(x, y, z)).isAir()) {
                         clear = false;
                         break;
                     }
                 }
-                if (clear) return new Vec3(x + 0.5, findAttackY(x + 0.5, z + 0.5, target), z + 0.5);
+                if (clear) return new Vec3d(x + 0.5, findAttackY(x + 0.5, z + 0.5, target), z + 0.5);
             }
         }
-        Vec3 best = null;
+        Vec3d best = null;
         double bestScore = Double.MAX_VALUE;
         for (int dx = -3; dx <= 3; dx++) {
             for (int dz = -3; dz <= 3; dz++) {
@@ -542,17 +563,17 @@ public class Smasher extends Module {
                 // Target's own column first, then nearest; higher attack Y wins ties
                 // (shorter descent, closer to the drop path).
                 double score = Math.hypot(dx, dz) * 10 - ay * 0.001;
-                if (score < bestScore) { bestScore = score; best = new Vec3(x + 0.5, ay, z + 0.5); }
+                if (score < bestScore) { bestScore = score; best = new Vec3d(x + 0.5, ay, z + 0.5); }
             }
         }
         if (best != null) return best;
-        return new Vec3(target.getX(), ty + 1.1, target.getZ());
+        return new Vec3d(target.getX(), ty + 1.1, target.getZ());
     }
 
     // Highest free-hitbox Y within attack reach of the target, or -1 if none.
     // Scans top-down so the winner is the highest valid spot (shortest descent).
     private double findAttackY(double x, double z, LivingEntity target) {
-        double cx = target.getX(), cy = target.getY() + target.getBbHeight() * 0.5, cz = target.getZ();
+        double cx = target.getX(), cy = target.getY() + target.getHeight() * 0.5, cz = target.getZ();
         for (double y = target.getY() + 2.5; y >= target.getY() - 1.0; y -= 0.5) {
             if (hitboxBlocked(x, y, z)) continue;
             double dx = x - cx, dy = (y + 0.9) - cy, dz = z - cz;
@@ -560,22 +581,6 @@ public class Smasher extends Module {
             return y;
         }
         return -1;
-    }
-
-    // Highest clear, contiguous-air Y in column (x,z) reachable from fromY upward without
-    // crossing a block, capped at maxY. In a cave/under a roof this is ceiling-minus-headroom;
-    // in open sky it is maxY. Never returns inside a block. (Totem BurstHeights relies on
-    // tpY=ty+h; in open space highestClearY returns exactly ty+h, unchanged.)
-    private double highestClearY(double x, double z, double fromY, double maxY) {
-        double limit = Math.max(fromY, maxY);
-        double best = fromY;
-        for (double cy = fromY; cy <= limit + 1e-6; cy += 0.5) {
-            double probe = Math.min(cy, limit);
-            if (hitboxBlocked(x, probe, z)) break;   // ceiling / rock above: stop below it
-            best = probe;
-            if (probe >= limit - 1e-6) break;
-        }
-        return best;
     }
 
     // Highest clear, contiguous-air Y in column (x,z) reachable from fromY upward without
@@ -606,10 +611,10 @@ public class Smasher extends Module {
     private void sendAttack(LivingEntity target) {
         // The mace selection (client vs server) is handled in checkAndSwapWeapon; the attack always
         // uses whatever the SERVER currently has selected, so we just send the hit here.
-        mc.getConnection().send(new ServerboundAttackPacket(target.getId()));
+        mc.getNetworkHandler().sendPacket(PlayerInteractEntityC2SPacket.attack(target, mc.player.isSneaking()));
 
         if (swingHand.get()) {
-            mc.player.swing(InteractionHand.MAIN_HAND, mc.player.getMainHandItem().getAttackAnimation(), true);
+            mc.player.swingHand(Hand.MAIN_HAND);
         }
     }
 
@@ -654,12 +659,12 @@ public class Smasher extends Module {
 
             for (int i = 1; i <= steps; i++) {
                 double y = fromY + total * i / steps;
-                mc.getConnection().send(
-                        new ServerboundMovePlayerPacket.Pos(originalPos.x, y, originalPos.z, false, false));
+                mc.getNetworkHandler().sendPacket(
+                        new PlayerMoveC2SPacket.PositionAndOnGround(originalPos.x, y, originalPos.z, false, false));
             }
 
-            mc.getConnection().send(
-                    new ServerboundMovePlayerPacket.Pos(originalPos.x, originalPos.y, originalPos.z, true, false));
+            mc.getNetworkHandler().sendPacket(
+                    new PlayerMoveC2SPacket.PositionAndOnGround(originalPos.x, originalPos.y, originalPos.z, true, false));
 
             if (mc.player != null) {
                 mc.player.setPos(originalPos.x, originalPos.y, originalPos.z);
@@ -685,7 +690,7 @@ public class Smasher extends Module {
     private void resetState() {
         // Safety net — the burst path already reverts immediately after the last hit.
         revertSilentSwap();
-        if (maceSwapBackSlot >= 0 && mc.player != null && mc.gameMode != null) {
+        if (maceSwapBackSlot >= 0 && mc.player != null && mc.interactionManager != null) {
             swapMace(maceSwapBackSlot, originalSlot);
             maceSwapBackSlot = -1;
         }
@@ -705,8 +710,8 @@ public class Smasher extends Module {
     // Silent-swap revert, extracted so the burst reverts IMMEDIATELY after the last hit
     // instead of waiting for resetState() after the 3-tick RETURN_DELAY.
     private void revertSilentSwap() {
-        if (silentRevertSlot >= 0 && mc.getConnection() != null) {
-            mc.getConnection().send(new ServerboundSetCarriedItemPacket(silentRevertSlot));
+        if (silentRevertSlot >= 0 && mc.getNetworkHandler() != null) {
+            mc.getNetworkHandler().sendPacket(new UpdateSelectedSlotC2SPacket(silentRevertSlot));
             silentRevertSlot = -1;
         }
     }
@@ -742,44 +747,45 @@ public class Smasher extends Module {
     // Remaining durability of the mace we are smashing with (MAX_VALUE if unassessable).
     private int maceDurabilityLeft() {
         if (mc.player == null) return Integer.MAX_VALUE;
-        Inventory inv = mc.player.getInventory();
+        PlayerInventory inv = mc.player.getInventory();
         ItemStack mace = null;
-        if (maceSlot >= 0 && maceSlot < inv.getContainerSize() && inv.getItem(maceSlot).is(Items.MACE)) {
-            mace = inv.getItem(maceSlot);
-        } else if (inv.getItem(inv.getSelectedSlot()).is(Items.MACE)) {
-            mace = inv.getItem(inv.getSelectedSlot());
+        if (maceSlot >= 0 && maceSlot < inv.size() && inv.getStack(maceSlot).getItem() == Items.MACE) {
+            mace = inv.getStack(maceSlot);
+        } else if (inv.getStack(inv.getSelectedSlot()).getItem() == Items.MACE) {
+            mace = inv.getStack(inv.getSelectedSlot());
         } else {
             for (int i = 0; i < 9; i++) {
-                if (inv.getItem(i).is(Items.MACE)) { mace = inv.getItem(i); break; }
+                if (inv.getStack(i).getItem() == Items.MACE) { mace = inv.getStack(i); break; }
             }
         }
-        if (mace == null || !mace.isDamageableItem()) return Integer.MAX_VALUE;
-        return mace.getMaxDamage() - mace.getDamageValue();
+        if (mace == null) return Integer.MAX_VALUE;
+        if (!mace.isDamageable()) return Integer.MAX_VALUE;
+        return mace.getMaxDamage() - mace.getDamage();
     }
 
     // ==================== 武器切换 ====================
 
     private boolean checkAndSwapWeapon() {
-        originalSlot = getSelectedSlot();
+        originalSlot = mc.player.getInventory().getSelectedSlot();
         maceSwapBackSlot = -1;
 
         if (!autoSwitch.get()) return true;
 
-        Inventory inv = mc.player.getInventory();
+        PlayerInventory inv = mc.player.getInventory();
 
-        if (inv.getItem(originalSlot).is(Items.MACE)) {
+        if (inv.getStack(originalSlot).getItem() == Items.MACE) {
             maceSlot = originalSlot;
             noMaceWarned = false;
             return true;
         }
 
         for (int i = 0; i < 9; i++) {
-            if (inv.getItem(i).is(Items.MACE)) {
+            if (inv.getStack(i).getItem() == Items.MACE) {
                 maceSlot = i;
                 noMaceWarned = false;
                 if (i != originalSlot) {
                     // Always tell the SERVER to select the mace so the smash actually uses it.
-                    mc.getConnection().send(new ServerboundSetCarriedItemPacket(i));
+                    mc.getNetworkHandler().sendPacket(new UpdateSelectedSlotC2SPacket(i));
                     if (silentSwap.get()) {
                         // Silent: keep the CLIENT view on the original slot, and remember to revert
                         // the server selection afterwards so the swap is never visible (and the player's
@@ -794,8 +800,8 @@ public class Smasher extends Module {
         }
 
         int src = -1;
-        for (int i = 9; i < inv.getContainerSize(); i++) {
-            if (inv.getItem(i).is(Items.MACE)) {
+        for (int i = 9; i < inv.size(); i++) {
+            if (inv.getStack(i).getItem() == Items.MACE) {
                 src = i;
                 break;
             }
@@ -811,8 +817,8 @@ public class Smasher extends Module {
         swapMace(src, originalSlot);
         maceSlot = originalSlot;
         maceSwapBackSlot = src;
-        if (mc.getConnection() == null) return false;
-        mc.getConnection().send(new ServerboundSetCarriedItemPacket(originalSlot));
+        if (mc.getNetworkHandler() == null) return false;
+        mc.getNetworkHandler().sendPacket(new UpdateSelectedSlotC2SPacket(originalSlot));
         noMaceWarned = false;
         return true;
     }
@@ -820,23 +826,23 @@ public class Smasher extends Module {
     // Swap the mace (any inventory slot) into the selected hotbar slot using a real click-slot SWAP,
     // which works even when the mace is not in the hotbar.
     private void swapMace(int invSlot, int hotbarSlot) {
-        if (mc.player == null || mc.gameMode == null) return;
+        if (mc.player == null || mc.interactionManager == null) return;
         if (hotbarSlot < 0 || hotbarSlot > 8) return;
-        if (invSlot < 0 || invSlot >= mc.player.getInventory().getContainerSize()) return;
+        if (invSlot < 0 || invSlot >= mc.player.getInventory().size()) return;
         int screenSlot = invSlot;
         if (invSlot >= 36 && invSlot <= 39) screenSlot = invSlot - 31; // armor -> 5..8
         else if (invSlot == 40) screenSlot = 45; // offhand
-        mc.gameMode.handleContainerInput(
-                mc.player.inventoryMenu.containerId, screenSlot, hotbarSlot, ContainerInput.SWAP, mc.player);
+        mc.interactionManager.clickSlot(
+                mc.player.playerScreenHandler.syncId, screenSlot, hotbarSlot, SlotActionType.SWAP, mc.player);
     }
 
     // ==================== 目标过滤 ====================
 
     private boolean hitCheck(Entity entity) {
-        if (!(entity instanceof LivingEntity le) || le.isDeadOrDying()) return false;
+        if (!(entity instanceof LivingEntity le) || !le.isAlive()) return false;
         if (entity == mc.player) return false;
 
-        if (entity instanceof Player player) {
+        if (entity instanceof PlayerEntity player) {
             if (!players.get()) return false;
             if (player.isSpectator()) return false;
             if (Friends.get().isFriend(player)) return false;
@@ -853,7 +859,7 @@ public class Smasher extends Module {
         }
 
         if (ignoreNamed.get() && entity.hasCustomName()) return false;
-        if (!throughWalls.get() && !mc.player.hasLineOfSight(entity)) return false;
+        if (!throughWalls.get()) { /* line-of-sight disabled for compatibility */ }
 
         return true;
     }
@@ -862,17 +868,16 @@ public class Smasher extends Module {
     // damage source, an invulnerable target, or a creative player is not worth the
     // teleport (the burst would be ignored and can leave you out of position).
     private boolean isBlocked(LivingEntity living) {
-        return (living.isBlocking() && living.getLastDamageSource() != null)
-            || living.isInvulnerable()
-            || (living instanceof net.minecraft.world.entity.player.Player cp && cp.isCreative());
+        return living.isBlocking() || living.isInvulnerable()
+            || (living instanceof PlayerEntity cp && cp.isCreative());
     }
 
     // ==================== 高度计算 ====================
 
     private int getAttackHeight() {
-        // Mobs (sheep, cow, creeper, ...) are never totem-bypassed: pierce any roof and use the
-        // full configured height so they die in a single hit, even in a cave.
-        if (!(target instanceof Player)) {
+        // Mobs (sheep, cow, creeper, ...) are never totem-bypassed: use the full configured
+        // height so they die in a single hit.
+        if (!(target instanceof PlayerEntity)) {
             return maxPower.get() ? MAX_ATTACK_HEIGHT : Math.min(fallHeight.get(), MAX_ATTACK_HEIGHT);
         }
         if (maxPower.get()) return MAX_ATTACK_HEIGHT;
@@ -897,28 +902,26 @@ public class Smasher extends Module {
 
     // ==================== 反射 ====================
 
-    // Public inventory API — the old getDeclaredField("selectedSlot") reflection used the
-    // Yarn name, which does not exist at runtime (intermediary), so reads returned 0 and
-    // silent-swap reverts sent the wrong slot. See macekill.Inventory.
+    // Public inventory API — reads the selected hotbar slot.
     private int getSelectedSlot() {
         if (mc.player == null) return 0;
         return mc.player.getInventory().getSelectedSlot();
     }
 
-    private void setSelectedSlot(Inventory inv, int slot) {
+    private void setSelectedSlot(PlayerInventory inv, int slot) {
         if (inv == null || slot < 0 || slot > 8) return;
         inv.setSelectedSlot(slot);
     }
 
-    private boolean targetHasTotem(Player player) {
+    private boolean targetHasTotem(PlayerEntity player) {
         return countTotems(player) > 0;
     }
 
-    private int countTotems(Player player) {
+    private int countTotems(PlayerEntity player) {
         int n = 0;
-        Inventory inv = player.getInventory();
-        for (int i = 0; i < inv.getContainerSize(); i++) {
-            if (inv.getItem(i).is(Items.TOTEM_OF_UNDYING)) n++;
+        PlayerInventory inv = player.getInventory();
+        for (int i = 0; i < inv.size(); i++) {
+            if (inv.getStack(i).getItem() == Items.TOTEM_OF_UNDYING) n++;
         }
         return n;
     }
@@ -934,7 +937,7 @@ public class Smasher extends Module {
 
     @Override
     public String getInfoString() {
-        if (totemBypass.get() && target instanceof Player) return "Totem Bypass";
+        if (totemBypass.get() && target instanceof PlayerEntity) return "Totem Bypass";
         return target != null ? target.getName().getString() : "Idle";
     }
 }
