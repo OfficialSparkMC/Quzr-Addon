@@ -315,22 +315,32 @@ public class Smasher extends Module {
             totems = Math.min(totems, Combat.MAX_TOTEM_HITS);
             // AutoTotem re-equips between ticks, so the whole strictly-escalating hit list
             // MUST land in a single tick (one mace smash) or the target always survives.
-            int maxH = Math.min(Combat.MAX_TOTEM_HITS,
-                Combat.worldTop(mc) - (int) Math.floor(target.getY()) - 1);
+            // Find the drop column FIRST so we know the actual clear headroom above the
+            // target (worldTop is open-sky only; underground uses real ceiling height).
+            Vec3 burstColumn = findDropColumn(target, MAX_ATTACK_HEIGHT);
+            double actualMaxH = highestClearY(burstColumn.x, burstColumn.z,
+                    burstColumn.y, Math.min(target.getY() + MAX_ATTACK_HEIGHT, Combat.worldTop(mc) - 1))
+                    - burstColumn.y;
+            int maxH = Math.min(Combat.MAX_TOTEM_HITS, (int) Math.floor(actualMaxH));
             if (maxH < 8) maxH = 8;
             List<Double> all = BurstHeights.build(totems, maxH, burstMode(),
                 drainHeights.get(), baseDrainHeight.get(), heightIncrement.get(), heightStep.get());
+            // If headroom can't fit totems + 1 hits (pop + kill), reduce totems so we at
+            // least get a kill hit. Better to pop fewer totems and kill than pop all and
+            // leave the target alive.
+            if (all.size() < totems + 1 && totems > 1) {
+                totems = all.size() - 1;
+                if (totems < 1) totems = 1;
+                all = BurstHeights.build(totems, maxH, burstMode(),
+                    drainHeights.get(), baseDrainHeight.get(), heightIncrement.get(), heightStep.get());
+            }
             if (all.isEmpty()) {
                 error("Failed to build totem-bypass hit list.");
             } else if (all.size() < totems + 1) {
-                error("Can only pop ~%d totems here", all.size() - 1);
+                warning("Can only pop ~%d totem(s) here (headroom limited)", all.size() - 1);
             }
             warnBurstPackets(all);
             checkMaceDurability(all.size());
-            // One column scan for the whole burst (per-hit rescans cost ~1M block
-            // lookups for a 198-burst and always return the same column mid-tick).
-            Vec3 burstColumn = all.isEmpty() ? null
-                : findDropColumn(target, all.get(all.size() - 1));
             boolean first = true;
             for (double h : all) {
                 attackOnce(target, h, first, burstColumn);
