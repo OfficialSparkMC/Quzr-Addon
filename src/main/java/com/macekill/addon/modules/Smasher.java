@@ -439,6 +439,9 @@ public class Smasher extends Module {
         lastSentZ = tz;
 
         sendAttack(target);
+        // Close movement batching so the server processes every burst packet this tick
+        // (1.21.11: avoids 'moved too quickly' drops when sending many move packets in one tick).
+        mc.getNetworkHandler().sendPacket(new ClientTickEndC2SPacket());
     }
 
     // Interpolate a move from->to in steps no larger than moveDistance on any axis. Used for both the
@@ -517,13 +520,13 @@ public class Smasher extends Module {
         return floorY;
     }
 
-    // Find where to drop onto the target. The returned Y is the ATTACK position, chosen so
-    // the final packet never lands inside a block. Scans columns near the target and picks the
-    // one with the MOST headroom above it (highest clear Y) — underground this finds cave shafts
-    // / openings going up so the fall (and mace damage) is maximized instead of being capped by
-    // the target's own low ceiling.
+    // Find where to drop onto the target. Scans columns near the target and picks the one
+    // with the MOST headroom above it (highest clear Y) — underground this finds cave shafts
+    // / openings going up so the fall (and mace damage) is maximized instead of being capped
+    // by the target's own low ceiling.
     //
-    // Returns null if no column has both a free in-reach hitbox AND usable headroom (> 1.5 fall).
+    // Returns a column with a clear attack position (just above target's head) and usable
+    // headroom above it. Falls back to target's own column if nothing better exists.
     private Vec3d findDropColumn(LivingEntity target, double height) {
         double ty = target.getY();
         int topY = (int) Math.floor(Math.min(ty + height, Combat.worldTop(mc) - 1));
@@ -531,54 +534,70 @@ public class Smasher extends Module {
         int cz = (int) Math.floor(target.getZ());
 
         Vec3d best = null;
-        double bestScore = Double.MIN_VALUE; // maximize headroomTop - attackY (max fall distance)
+        double bestFall = 0.0;
         for (int dx = -5; dx <= 5; dx++) {
             for (int dz = -5; dz <= 5; dz++) {
                 if (Math.hypot(dx, dz) > 4.5) continue; // keep within mace attack reach
                 int x = cx + dx, z = cz + dz;
                 double ax = x + 0.5, az = z + 0.5;
-                double ay = findAttackY(ax, az, target);
-                if (ay < 0) continue; // no free in-reach hitbox in this column
+                // Lowest clear spot just above target's head (maximizes fall distance)
+                double ay = findAttackPosition(ax, az, target);
+                if (ay < 0) continue; // no clear space near target in this column
                 // How high can we rise in this column before hitting a ceiling?
-                double hTop = highestClearY(ax, az, ay, topY);
-                double fall = hTop - ay;
-                if (fall <= 1.5) continue; // not enough fall to even trigger a smash
-                double score = fall; // higher = better (more mace damage)
-                if (score > bestScore) {
-                    bestScore = score;
+                double riseTop = highestClearY(ax, az, ay, topY);
+                double fall = riseTop - ay;
+                if (fall <= 0.0) continue; // no usable headroom
+                if (fall > bestFall) {
+                    bestFall = fall;
                     best = new Vec3d(ax, ay, az);
                 }
             }
         }
-        // Fallback: target's own column, even with little headroom (better than nothing).
+        // Fallback: attack from just above target's own column head, even with little headroom.
         if (best == null) {
-            double ay = findAttackY(target.getX() + 0.5, target.getZ() + 0.5, target);
+            double ay = findAttackPosition(target.getX() + 0.5, target.getZ() + 0.5, target);
             if (ay >= 0) return new Vec3d(target.getX() + 0.5, ay, target.getZ() + 0.5);
-            return new Vec3d(target.getX(), ty + 1.1, target.getZ());
+            return new Vec3d(target.getX(), ty + 0.5, target.getZ());
         }
         return best;
     }
 
-    // Highest free-hitbox Y within attack reach of the target, or -1 if none.
-    // Scans top-down so the winner is the highest valid spot (shortest descent).
-    private double findAttackY(double x, double z, LivingEntity target) {
-        double cx = target.getX(), cy = target.getY() + target.getHeight() * 0.5, cz = target.getZ();
-        for (double y = target.getY() + 2.5; y >= target.getY() - 1.0; y -= 0.5) {
-            if (hitboxBlocked(x, y, z)) continue;
-            double dx = x - cx, dy = (y + 0.9) - cy, dz = z - cz;
-            if (dx * dx + dy * dy + dz * dz > 2.9 * 2.9) continue;
-            return y;
+    // Find the LOWEST clear position just above the target's head (maximizes fall distance).
+    // Scans upward from target's head level so we start as close to the target as possible.
+    private double findAttackPosition(double x, double z, LivingEntity target) {
+        double ty = target.getY();
+        double headY = ty + target.getHeight(); // ~1.8 for player
+        double reachLimit = ty + 12.0; // don't scan unreasonably high
+        for (double y = headY + 0.25; y <= reachLimit; y += 0.5) {
+            if (!hitboxBlocked(x, y, z)) {
+                // Check attack reach (horizontal distance to target)
+                double cx = target.getX(), cz = target.getZ();
+                double dx = x - cx, dz = z - cz;
+                if (dx * dx + dz * dz <= 2.9 * 2.9) {
+                    return y;
+                }
+            }
         }
         return -1;
     }
 
     // Highest clear, contiguous-air Y in column (x,z) reachable from fromY upward without
-    // crossing a block, capped at maxY. In a cave/under a roof this is ceiling-minus-headroom;
-    // in open sky it is maxY. Never returns inside a block.
+    // crossing a block, capped at maxY. If fromY itself is blocked, scans down first to find
+    // clear air, then scans up. Never returns inside a block.
     private double highestClearY(double x, double z, double fromY, double maxY) {
         double limit = Math.max(fromY, maxY);
-        double best = fromY;
-        for (double cy = fromY; cy <= limit + 1e-6; cy += 0.5) {
+        // If starting position is blocked, scan down to find clear air
+        double startY = fromY;
+        if (hitboxBlocked(x, fromY, z)) {
+            for (double yy = fromY - 0.5; yy > 0.0; yy -= 0.5) {
+                if (!hitboxBlocked(x, yy, z)) {
+                    startY = yy;
+                    break;
+                }
+            }
+        }
+        double best = startY;
+        for (double cy = startY; cy <= limit + 1e-6; cy += 0.5) {
             double probe = Math.min(cy, limit);
             if (hitboxBlocked(x, probe, z)) break;   // ceiling / rock above: stop below it
             best = probe;
