@@ -339,11 +339,8 @@ public class Smasher extends Module {
             totems = Math.min(totems, Combat.MAX_TOTEM_HITS);
             // AutoTotem re-equips between ticks, so the whole strictly-escalating hit list
             // MUST land in a single tick (one mace smash) or the target always survives.
-            // Totem burst heights must fit real headroom: worldTop is open-sky only. Underground
-            // / under a roof use availableClearance (contiguous clear air scanned above target),
-            // so burst heights stay reachable and deal strictly increasing damage instead of
-            // collapsing onto the ceiling and popping nothing.
-            int maxH = Math.min(Combat.MAX_TOTEM_HITS, availableClearance(target));
+            int maxH = Math.min(Combat.MAX_TOTEM_HITS,
+                Combat.worldTop(mc) - (int) Math.floor(target.getY()) - 1);
             if (maxH < 8) maxH = 8;
             List<Double> all = BurstHeights.build(totems, maxH, burstMode(),
                 drainHeights.get(), baseDrainHeight.get(), heightIncrement.get(), heightStep.get());
@@ -401,21 +398,10 @@ public class Smasher extends Module {
     private void attackOnce(LivingEntity target, double height, boolean primeFall, Vec3d column) {
         if (mc.player == null || mc.world == null || mc.getNetworkHandler() == null || height < 1) return;
 
-        // UNDERGROUND-SAFE: teleport packets are not a free pass through rock - a packet that
-        // lands inside a block is rejected by the server (you are snapped back), which would lose
-        // the fall and kill the smash. The drop runs in a column whose ATTACK position has a free
-        // hitbox within reach (see findDropColumn). The ASCENT height is requested as ty+height,
-        // but clamped to the highest clear, contiguous-air Y in that same column below any
-        // ceiling/roof. Underground we can't rise above rock; we rise into the clear headroom
-        // that actually exists so the fall still builds. Never emit a packet inside a block.
         double ty = target.getY();
         Vec3d drop = column != null ? column : findDropColumn(target, height);
         double tx = drop.x, tz = drop.z, attackY = drop.y;
-        // CAVE/UNDERGROUND-SAFE: requested ascent is ty+height, but clamped to the highest
-        // clear contiguous-air Y in the attack column below any ceiling/roof (never inside
-        // rock, which the server rejects -> lost fall). In open sky this is ty+height.
-        double requestedTop = Math.min(ty + height, Combat.worldTop(mc) - 1);
-        double tpY = highestClearY(tx, tz, attackY, requestedTop);
+        double tpY = Math.min(ty + height, Combat.worldTop(mc) - 1);
 
         if (rotate.get()) {
             float yaw = getYawTo(target);
@@ -440,8 +426,7 @@ public class Smasher extends Module {
         // - The DESCENT is stepped down in <= moveDistance increments; block-intersecting
         //   steps skip thin roofs / pass thick rock in-cap so the fall is preserved.
         Vec3d start = new Vec3d(mc.player.getX(), mc.player.getY(), mc.player.getZ());
-        stepMove(start, new Vec3d(tx, attackY, tz));
-        stepMove(new Vec3d(tx, attackY, tz), new Vec3d(tx, tpY, tz));
+        stepMove(start, new Vec3d(tx, tpY, tz));
         stepMoveDown(tx, tpY, attackY, tz);
         lastSentX = tx;
         lastSentY = attackY;
@@ -473,8 +458,7 @@ public class Smasher extends Module {
 
     // Step DOWN from (x, fromY, z) to (x, toY, z) in <= moveDistance increments. Every
     // packet stays inside the per-packet move cap; block-intersecting steps skip thin
-    // roofs (first clear Y) or pass thick rock in-cap; a single huge jump would trip
-    // "moved too quickly".
+    // roofs / pass thick rock in-cap so the fall is preserved.
     private void stepMoveDown(double x, double fromY, double toY, double z) {
         double step = Math.min(moveDistance.get(), 99);
         double y = fromY;
@@ -484,10 +468,14 @@ public class Smasher extends Module {
             if (next < toY) next = toY;
             if (hitboxBlocked(x, next, z)) {
                 double clear = firstClearBelow(x, next, z, toY);
-                if (clear >= toY) next = clear;  // stay in clear air; never emit in-rock
-                else break;
+                if (clear > toY && (y - clear) <= step + 1e-6) {
+                    y = clear; // thin roof: skip past it, still one in-cap packet
+                } else {
+                    y = next; // thick rock: straight through, in-cap
+                }
+            } else {
+                y = next;
             }
-            y = next;
             mc.getNetworkHandler().sendPacket(
                     new PlayerMoveC2SPacket.PositionAndOnGround(x, y, z, false, false));
             lastSentX = x;
@@ -581,31 +569,6 @@ public class Smasher extends Module {
             return y;
         }
         return -1;
-    }
-
-    // Highest clear, contiguous-air Y in column (x,z) reachable from fromY upward without
-    // crossing a block, capped at maxY. In a cave/under a roof this is ceiling-minus-headroom;
-    // in open sky it is maxY. Never returns inside a block. (Totem BurstHeights relies on
-    // tpY=ty+h; in open space highestClearY returns exactly ty+h, unchanged.)
-    private double highestClearY(double x, double z, double fromY, double maxY) {
-        double limit = Math.max(fromY, maxY);
-        double best = fromY;
-        for (double cy = fromY; cy <= limit + 1e-6; cy += 0.5) {
-            double probe = Math.min(cy, limit);
-            if (hitboxBlocked(x, probe, z)) break;   // ceiling / rock above: stop below it
-            best = probe;
-            if (probe >= limit - 1e-6) break;
-        }
-        return best;
-    }
-
-    // Clear contiguous vertical headroom above the target in its own column: how high we can
-    // rise (and thus fall back from) without piercing a ceiling. Used for totem-burst maxH so
-    // burst heights stay reachable underground instead of promising open-sky worldTop.
-    private int availableClearance(LivingEntity target) {
-        double baseY = target.getY();
-        double top = highestClearY(target.getX(), target.getZ(), baseY, Combat.worldTop(mc) - 1);
-        return Math.max(0, (int) Math.floor(top - baseY));
     }
 
     private void sendAttack(LivingEntity target) {
