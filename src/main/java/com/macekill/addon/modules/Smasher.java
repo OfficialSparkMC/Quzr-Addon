@@ -321,8 +321,11 @@ public class Smasher extends Module {
             // top says nothing - scan the target's column for clear, contiguous air below the
             // ceiling. Heights that can't actually be reached in clear space would make several
             // burst hits collide with the ceiling, lose fall distance and deal identical damage.
-            int maxH = Math.min(Combat.MAX_TOTEM_HITS,
-                Combat.worldTop(mc) - (int) Math.floor(target.getY()) - 1);
+            // Totem burst heights must fit real headroom: worldTop is open-sky only. Underground
+            // / under a roof use availableClearance (contiguous clear air scanned above target),
+            // so burst heights stay reachable and deal strictly increasing damage instead of
+            // collapsing onto the ceiling and popping nothing.
+            int maxH = Math.min(Combat.MAX_TOTEM_HITS, availableClearance(target));
             if (maxH < 8) maxH = 8;
             List<Double> all = BurstHeights.build(totems, maxH, burstMode(),
                 drainHeights.get(), baseDrainHeight.get(), heightIncrement.get(), heightStep.get());
@@ -560,6 +563,7 @@ public class Smasher extends Module {
     }
 
     // Highest clear, contiguous-air Y in column (x,z) reachable from fromY upward without
+    // Highest clear, contiguous-air Y in column (x,z) reachable from fromY upward without
     // crossing a block, capped at maxY. In a cave/under a roof this is ceiling-minus-headroom;
     // in open sky it is maxY. Never returns inside a block. (Totem BurstHeights relies on
     // tpY=ty+h; in open space highestClearY returns exactly ty+h, unchanged.)
@@ -573,6 +577,15 @@ public class Smasher extends Module {
             if (probe >= limit - 1e-6) break;
         }
         return best;
+    }
+
+    // Clear contiguous vertical headroom above the target in its own column: how high we can
+    // rise (and thus fall back from) without piercing a ceiling. Used for totem-burst maxH so
+    // burst heights stay reachable underground instead of promising open-sky worldTop.
+    private int availableClearance(LivingEntity target) {
+        double baseY = target.getY();
+        double top = highestClearY(target.getX(), target.getZ(), baseY, Combat.worldTop(mc) - 1);
+        return Math.max(0, (int) Math.floor(top - baseY));
     }
 
     private void sendAttack(LivingEntity target) {
