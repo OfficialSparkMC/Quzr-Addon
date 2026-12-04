@@ -565,7 +565,7 @@ public class Smasher extends Module {
                 double riseTop = highestClearY(ax, az, ay, topY);
                 double fall = riseTop - ay;
                 if (fall < 0.0) continue; // no usable headroom at all
-                if (fall > bestFall) {
+                if (fall >= bestFall) {
                     bestFall = fall;
                     best = new Vec3d(ax, ay, az);
                 }
@@ -586,7 +586,7 @@ public class Smasher extends Module {
         double ty = target.getY();
         double headY = ty + target.getHeight(); // ~1.8 for player
         double reachLimit = ty + 12.0; // don't scan unreasonably high
-        for (double y = headY + 0.25; y <= reachLimit; y += 0.5) {
+        for (double y = headY; y <= reachLimit; y += 0.5) {
             if (!hitboxBlocked(x, y, z)) {
                 // Check attack reach (horizontal distance to target)
                 double cx = target.getX(), cz = target.getZ();
