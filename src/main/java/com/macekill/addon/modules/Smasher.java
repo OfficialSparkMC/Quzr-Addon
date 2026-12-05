@@ -575,7 +575,7 @@ public class Smasher extends Module {
         if (best == null) {
             double ay = findAttackPosition(target.getX() + 0.5, target.getZ() + 0.5, target);
             if (ay >= 0) return new Vec3d(target.getX() + 0.5, ay, target.getZ() + 0.5);
-            return new Vec3d(target.getX(), ty + 0.5, target.getZ());
+            return new Vec3d(target.getX(), target.getY() + target.getHeight() + 0.1, target.getZ());
         }
         return best;
     }
@@ -631,9 +631,8 @@ public class Smasher extends Module {
     private void buildFallDistanceMicro(double x, double z, double fromY, double targetFeetY) {
         double fallStep = 0.05;
         double fallFloor = targetFeetY + 0.1; // stop just above target's feet
-        double needed = 1.6 - (fromY - targetFeetY); // fall already built + needed
-        if (needed <= 0.0) return; // already have enough fall distance
-        int steps = (int) Math.ceil(needed / fallStep);
+        if (fromY <= fallFloor) return; // can't move down at all
+        int steps = (int) Math.ceil((fromY - fallFloor) / fallStep);
         double curY = fromY;
         for (int i = 1; i <= steps; i++) {
             double nextY = curY - fallStep;
