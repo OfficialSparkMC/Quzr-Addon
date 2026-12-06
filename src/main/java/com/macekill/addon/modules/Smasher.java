@@ -715,23 +715,25 @@ public class Smasher extends Module {
         }
 
         if (doReturn) {
-            // If the server rejected a move it has already snapped the client to the real
-            // position; start the descent from there instead of our last sent position.
-            double fromY = serverCorrected && mc.player != null ? mc.player.getY() : lastSentY;
-            double step = Math.max(1.0, Math.min(moveDistance.get(), 99));
-            double total = originalPos.y - fromY;
-            int steps = (int) Math.ceil(Math.abs(total) / step);
-            if (steps < 1) steps = 1;
-
-            for (int i = 1; i <= steps; i++) {
-                double y = fromY + total * i / steps;
-                if (i == steps) y = originalPos.y;
-                sendPos(originalPos.x, y, originalPos.z);
+            // After the smash we are already at attackY (+ a small nudge). Return to the
+            // exact start without accumulating fall: up (clear fall) -> origin -> land.
+            if (serverCorrected && mc.player != null) {
+                // Server snapped us somewhere else; re-sync to original without a big drop.
+                sendPos(originalPos.x, originalPos.y + 0.1, originalPos.z);
+                sendPos(originalPos.x, originalPos.y, originalPos.z);
+            } else {
+                // Normal path: nudge up from current pos to clear any leftover fall distance.
+                sendPos(lastSentX, lastSentY + 0.1, lastSentZ);
+                if (Math.abs(lastSentX - originalPos.x) > 0.01
+                    || Math.abs(lastSentY - originalPos.y) > 0.01
+                    || Math.abs(lastSentZ - originalPos.z) > 0.01) {
+                    sendPos(originalPos.x, originalPos.y + 0.1, originalPos.z);
+                    sendPos(originalPos.x, originalPos.y, originalPos.z);
+                }
             }
-
-            // Reset the server's fall distance with a tiny upward nudge before landing.
-            // Without this a rejected or missed smash would deal its fall distance to us.
-            sendPos(originalPos.x, originalPos.y + 0.05, originalPos.z);
+            // Clear fall again before onGround landing (the 0.1 down would be harmless,
+            // but be explicit).
+            sendPos(originalPos.x, originalPos.y + 0.1, originalPos.z);
             sendPosOnGround(originalPos.x, originalPos.y, originalPos.z);
 
             if (mc.player != null) {
