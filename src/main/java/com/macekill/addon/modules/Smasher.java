@@ -532,11 +532,12 @@ public class Smasher extends Module {
         return true;
     }
 
-    // After the burst, reset the server's fall distance while still inside the tick:
-    // a tiny upward move is a movedUpwards packet, which clears fallDistance. Without
-    // it a rejected final hit would land us with the full accumulated fall.
+    // Reset the server's fall distance: a tiny upward move makes movedUpwards=true,
+    // which clears fallDistance. Critical when a hit didn't land as a mace smash (or
+    // the burst used the full packet budget) so we don't take the accumulated fall.
     private void resetFallNudge() {
-        if (mc.getConnection() == null || serverCorrected || tickPackets >= 19) return;
+        if (mc.getConnection() == null || serverCorrected) return;
+        // sendPos() closes the client tick, so this is safe even as the last move.
         sendPos(lastSentX, lastSentY + 0.1, lastSentZ);
     }
 
