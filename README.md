@@ -2,6 +2,8 @@
 
 ![Quzr Addon Icon](src/main/resources/assets/icons/icon.png)
 <br>
+> **Beta:** This project is in beta and may have bugs/issues.
+
 > Meteor-Client addon, made by Me. Mostly mace pvp stuff plus some handy utilities.
 
 
