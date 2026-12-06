@@ -11,8 +11,8 @@ import meteordevelopment.meteorclient.systems.friends.Friends;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.systems.modules.Modules;
 import meteordevelopment.meteorclient.utils.player.InvUtils;
-import meteordevelopment.orbit.EventHandler;
 import meteordevelopment.meteorclient.mixininterface.IPlayerInteractEntityC2SPacket;
+import meteordevelopment.orbit.EventHandler;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.LivingEntity;
 import net.minecraft.entity.player.PlayerEntity;
@@ -35,6 +35,11 @@ import java.util.List;
  * Smasher - totem-bypass mace smash triggered by the specific entity YOU hit (or that
  * another module sends an attack packet to). The smash is performed locally (vertical
  * VClip from your current position onto the hit entity) - no long-range teleport.
+ *
+ * Underground-safe: when buried under blocks with no headroom above the target, the
+ * module builds fall distance with micro-downward packets (0.05 blocks each) from the
+ * attack position down to just above the target's feet. Even a small fall distance
+ * (&gt;1.5) triggers the mace smash bonus.
  */
 public class Smasher extends Module {
     // ==================== 设置组 ====================
@@ -413,6 +418,14 @@ public class Smasher extends Module {
         double ty = target.getY();
         Vec3d drop = column != null ? column : findDropColumn(target, height);
         double tx = drop.x, tz = drop.z, attackY = drop.y;
+
+        // UNDERGROUND-SAFE: The drop column might be inside a block if the target is buried.
+        // Clamp the attack Y to the highest clear air below it so we never teleport into rock.
+        if (hitboxBlocked(tx, attackY, tz)) {
+            attackY = highestClearY(tx, tz, attackY - 0.5, attackY);
+            if (attackY < ty) attackY = ty; // never go below the target's feet
+        }
+
         // UNDERGROUND-SMART: rise to the selected column's clear ceiling (capped at ty+height)
         // instead of blindly aiming ty+height into the roof. This maximizes fallDistance
         // underground where caves/shafts may offer more headroom than the target's own column.
@@ -565,7 +578,7 @@ public class Smasher extends Module {
                 double riseTop = highestClearY(ax, az, ay, topY);
                 double fall = riseTop - ay;
                 if (fall < 0.0) continue; // no usable headroom at all
-                if (fall >= bestFall) {
+                if (fall > bestFall) {
                     bestFall = fall;
                     best = new Vec3d(ax, ay, az);
                 }
