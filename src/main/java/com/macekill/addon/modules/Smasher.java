@@ -36,7 +36,7 @@ import java.util.List;
  * another module sends an attack packet to). The smash is performed locally (vertical
  * VClip from your current position onto the hit entity) - no long-range teleport.
  *
- * Underground-safe: when buried under blocks with no headroom above the target, the
+ * Underground-safe: when buried under blocks with no clear air above the target, the
  * module builds fall distance with micro-downward packets (0.05 blocks each) from the
  * attack position down to just above the target's feet. Even a small fall distance
  * (&gt;1.5) triggers the mace smash bonus.
@@ -339,9 +339,6 @@ public class Smasher extends Module {
             int totems = totemsToPop.get();
             if (detectTotem.get()) totems = Math.min(totems, countTotems(p));
 
-            // Accurate count: exactly `totemsToPop` totems -> `totemsToPop` + 1 killing hits
-            // (BurstHeights appends one kill hit); nothing extra, capped at MAX_TOTEM_HITS.
-            totems = Math.min(totems, Combat.MAX_TOTEM_HITS);
             // AutoTotem re-equips between ticks, so the whole strictly-escalating hit list
             // MUST land in a single tick (one mace smash) or the target always survives.
             // Find the drop column FIRST so we know the actual clear headroom above the
@@ -419,16 +416,13 @@ public class Smasher extends Module {
         Vec3d drop = column != null ? column : findDropColumn(target, height);
         double tx = drop.x, tz = drop.z, attackY = drop.y;
 
-        // UNDERGROUND-SAFE: The drop column might be inside a block if the target is buried.
-        // Clamp the attack Y to the highest clear air below it so we never teleport into rock.
-        if (hitboxBlocked(tx, attackY, tz)) {
-            attackY = highestClearY(tx, tz, attackY - 0.5, attackY);
-            if (attackY < ty) attackY = ty; // never go below the target's feet
-        }
-
-        // UNDERGROUND-SMART: rise to the selected column's clear ceiling (capped at ty+height)
-        // instead of blindly aiming ty+height into the roof. This maximizes fallDistance
-        // underground where caves/shafts may offer more headroom than the target's own column.
+        // UNDERGROUND-SAFE: teleport packets are not a free pass through rock - a packet that
+        // lands inside a block is rejected by the server (you are snapped back), which would lose
+        // the fall and kill the smash. The drop column has a free ATTACK position (see
+        // findDropColumn). The ASCENT height is requested as ty+height, but clamped to the
+        // highest clear, contiguous-air Y in that same column below any ceiling/roof.
+        // Underground we can't rise above rock; we rise into the clear headroom that actually
+        // exists so the fall still builds. Never emit a packet inside a block.
         double requestedTop = Math.min(ty + height, Combat.worldTop(mc) - 1);
         double tpY = highestClearY(tx, tz, attackY, requestedTop);
 
@@ -466,7 +460,7 @@ public class Smasher extends Module {
         // Build additional fall distance with micro-downward packets when headroom above
         // the target is small (e.g. buried under blocks). Falls from attackY down toward
         // target's feet in 0.05 block increments, accumulating server-side fallDistance
-        // without needing open sky above. Enough fall (>1.5) triggers mace smash bonus.
+        // without needing open sky above. Enough fall (&gt;1.5) triggers mace smash bonus.
         buildFallDistanceMicro(tx, tz, attackY, ty);
 
         sendAttack(target);
@@ -641,6 +635,9 @@ public class Smasher extends Module {
     // or no headroom above the target (e.g. buried under blocks). Each packet moves down
     // fallStep blocks; small steps avoid "moved wrongly" / in-block rejection. We stop at
     // targetFeetY + fallFloor so we don't end up inside the target's hitbox.
+    //
+    // NOTE: fallDistance only updates once per server tick. This sends down packets in the
+    // current tick; the attack must be sent in the NEXT tick for fallDistance to be applied.
     private void buildFallDistanceMicro(double x, double z, double fromY, double targetFeetY) {
         double fallStep = 0.05;
         double fallFloor = targetFeetY + 0.1; // stop just above target's feet
