@@ -391,6 +391,12 @@ public class Smasher extends Module {
         double ty = target.getY();
         Vec3 drop = column != null ? column : findDropColumn(target, height);
         double tx = drop.x, tz = drop.z, attackY = drop.y;
+        // If the attack position is inside a block (buried under ceiling), clamp down to
+        // the highest clear air below it so we never teleport into rock.
+        if (hitboxBlocked(tx, attackY, tz)) {
+            attackY = highestClearY(tx, tz, attackY - 0.5, attackY);
+            if (attackY < ty) attackY = ty; // never go below the target's feet
+        }
         // UNDERGROUND-SMART: rise to the selected column's clear ceiling (capped at ty+height)
         // instead of blindly aiming ty+height into the roof. This maximizes fallDistance
         // underground where caves/shafts may offer more headroom than the target's own column.
