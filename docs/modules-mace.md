@@ -24,34 +24,42 @@ Flow: `onTick IDLE → tickIdle()` finds `Targeting.findBestTarget`, saves `orig
 Totem path ignores all drain settings and builds `Combat.totemBypassHeights(min(countTotems,+3), clearance)`.
 `doReturn()` always steps back to `originalPos`.
 
-## Smasher — `modules/Smasher.java` (894 lines)
+## Smasher — `modules/Smasher.java`
 
 Settings: `Move Step(8)`, `Auto Switch(on)`, `Rotate(on)`, `Swing Hand(off)`, `Return to Start(on)`,
-`Disable When Blocked(on)`, `Max Damage(on) + Attack Height(170)`, `Silent Swap(off)`,
-`Fall Packets(4, 0-17)`, totem group `Totem Bypass(off)`, `Detect Totem(on)`,
+`Disable When Blocked(on)`, `Max Damage(on) + Attack Height(170, max 300)`, `Silent Swap(off)`,
+`Pierce Roofs(on)`, totem group `Totem Bypass(off)`, `Detect Totem(on)`,
 `Drain Mode(SPREAD)`, `Drain Heights["4","8","12","16"]`, `Base Drain Height(4)`,
-`Height Increment(4)`, `Totem Attacks(4)`, `Totems To Pop(24)`, `Height Step(1.0, 0.25-2.0)`,
+`Height Increment(4)`, `Totem Attacks(4)`, `Totems To Pop(24, 1-198)`, `Height Step(1.0, 0.25-2.0)`,
 hidden `Single Tick`/`Hits Per Tick`;
 `Target{Players(on), Entities(off), Through Walls(off), Ignore Named(off), List Mode(Off), Player List("")}`.
 
-Same triggered (not auto-targeting) smash the deleted `TpMace` shared, but self-contained. Listens to `AttackEntityEvent`
-(public `entity` field) and `PacketEvent.Send` for `ServerboundAttackPacket` — 26.x sends attacks as
-their own packet carrying the entity id, so `pkt.entityId()` resolves the target (no reflection or
-Meteor mixin accessor; `request(LivingEntity)` is kept for other modules). Filters:
-`Players/Entities/Through Walls/Ignore Named/List Mode`.
-`Disable When Blocked(on)` skips blocking+recent-damage, invulnerable, or creative targets.
-Phases `IDLE → SMASH → RETURN_DELAY`. Totem burst, `Drain Mode` (`SPREAD`/`LIST`/`INCREMENTAL`),
-pierce ceiling, packet estimate, and immediate silent revert are the same implementation the
-former `TpMace` carried (fixed 2026-09-25). `runSmash`/`attackOnce`/`stepMove`/`stepMoveDown`/
-`findDropColumn`/`returnToStart` are self-contained here (written as cousins of the former
-TpMace). The burst path pierces any roof (world top is the only limit), so it works in caves
-without a separate cave mode.
+Triggered (not auto-targeting). Listens to `AttackEntityEvent` and `PacketEvent.Send` for
+`ServerboundAttackPacket` (`pkt.entityId()` resolves the target on 26.x). Filters:
+`Players/Entities/Through Walls/Ignore Named/List Mode`. `Disable When Blocked(on)` skips
+blocking+recent-damage, invulnerable, or creative targets. Phases `IDLE → SMASH → RETURN_DELAY`.
 
-`Cave Safe` and `Sustained Drain` were removed on 2026-11-25 together with their
-`macekill/CaveBurst.java` planner and `caveBurstSimulation` proof harness. The strictly
-increasing single-burst list is the only totem-bypass implementation: AutoTotem re-equips
-between ticks, so the whole list must land in one tick / one mace smash. Remaining totems
-above `Totems To Pop` are not chased automatically.
+Smash model (one server tick): suppress vanilla movement packets (Meteor move-packet tag),
+send optional aim rotation as a budget filler, then per hit send `StatusOnly` (refreshes Paper
+`allowedPlayerTicks`), one `Pos` up to a verified clear top, one `Pos` down to the attack
+position, then `ServerboundAttackPacket`. The down destination is the tick-start position, so
+its `d7` is 0 while the full downward delta is added to `fallDistance` (mace bonus). A final
+small upward nudge resets fall distance when a hit is rejected.
+
+Limits (Paper/vanilla movement rules): one server tick accepts ~20 move packets and a per-packet
+speed cap of ~`10 * i` blocks (`i` = move-packet index, grows via filler packets). Smasher caps
+a single-tick fall to 180 blocks and a totem burst to 5 hits (4 totems + kill). Bursts must land
+in one tick because AutoTotem re-equips between ticks. Heights are planned against the real
+packet budget and must start at a lethal floor (~60 blocks) to pop armoured targets.
+
+Underground: the attack uses the player's own column. The top is the highest contiguous clear air,
+or (with `Pierce Roofs`) the first clear air pocket above the roof, climbed only through clear
+air so the destination is verified. The server validates the destination box, not the straight
+path, so a vertical clipped move can land above a roof when the destination is clear; strict
+movement plugins/configs may reject it and the module falls back to cave headroom. If there is
+no headroom at all (buried/2-high tunnel), it does a small micro-fall salvage instead of a fake
+roof teleport. On a server position correction (`ClientboundPlayerPositionPacket`) the smash
+stops and return starts from the corrected position.
 
 ## MaceBreakerPro — `modules/MaceBreakerPro.java` (159 lines)
 

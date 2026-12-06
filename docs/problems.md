@@ -247,3 +247,20 @@
    done by deletion.
 5. PARTIAL 2026-09-25: SpearKill queue capped at 500. ~~AntiAirMiss~~ deleted 2026-11-18; still TODO: rate-limit Rise/Speed/MassTpa.
 6. TODO: Async `InvUtils.move` → tick-delayed attack; unify slot reflection into one tested helper.
+
+47. **Smasher single-tick/roof-pierce limits (26.3 rewrite).** The totem burst must land in one
+    server tick because AutoTotem re-equips between ticks. Paper/vanilla movement checks cap what
+    fits in one tick: ~20 move packets total, per-packet speed cap `10 * i` blocks (`i` = move
+    packet index within the tick), and `allowedPlayerTicks` decremented per moving packet (reset by
+    a zero-delta `StatusOnly` move packet; `ClientTickEndPacket` only clears per-tick position
+    flags, not the packet count). Smasher plans heights against this budget (<=180 blocks fall,
+    <=5 hits = 4 totems + kill). The down packet returns to the tick-start position so its `d7`
+    is 0 and the speed cap does not block the fall-distance accumulation.
+
+    Roof piercing is destination-validated: the server checks the destination AABB, not the
+    straight path, so a vertical move can land in a clear pocket above a roof. Stock Paper still
+    rejects clipped moves from clear air in survival (`fail && !level.noCollision(oldAABB)` and
+    `PlayerFailMoveEvent.CLIPPED_INTO_BLOCK` is not allowed by default), and vanilla also rejects
+    `moved wrongly` moves; strict anticheats reject teleports outright. In those cases Smasher
+    falls back to contiguous cave headroom and warns. A sealed cave with no clear pocket above the
+    roof cannot produce 150 blocks of fall on strict servers. Not in-game tested in this session.
