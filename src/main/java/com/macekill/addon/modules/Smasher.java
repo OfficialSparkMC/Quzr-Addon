@@ -339,6 +339,9 @@ public class Smasher extends Module {
             int totems = totemsToPop.get();
             if (detectTotem.get()) totems = Math.min(totems, countTotems(p));
 
+            // Accurate count: exactly `totemsToPop` totems -> `totemsToPop` + 1 killing hits
+            // (BurstHeights appends one kill hit); nothing extra, capped at MAX_TOTEM_HITS.
+            totems = Math.min(totems, Combat.MAX_TOTEM_HITS);
             // AutoTotem re-equips between ticks, so the whole strictly-escalating hit list
             // MUST land in a single tick (one mace smash) or the target always survives.
             // Find the drop column FIRST so we know the actual clear headroom above the
