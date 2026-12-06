@@ -16,8 +16,8 @@ import java.util.List;
  *
  * The ceiling used here is the PIERCE ceiling (world top above the target), not the
  * VClip clearance to the nearest roof — so bursts keep working inside caves / under a
- * roof, where the smash teleports straight up through the ceiling (see Smasher
- * stepMoveDown, which skips block-intersecting steps).
+ * roof, where the smash teleports straight up through the ceiling (see TpMace /
+ * Smasher stepMoveDown, which skips block-intersecting steps).
  */
 public final class BurstHeights {
     private BurstHeights() {}
@@ -47,12 +47,24 @@ public final class BurstHeights {
      */
     public static List<Double> build(int totemsWanted, double maxH, Mode mode,
                                      List<String> listHeights, double base, double inc, double step) {
+        return build(totemsWanted, maxH, mode, listHeights, base, inc, step, MIN_LETHAL);
+    }
+
+    /**
+     * Same as {@link #build(int, double, Mode, List, double, double, double)} but with a
+     * caller-supplied first-hit floor. A first hit below ~60 blocks is not lethal against
+     * a fully armoured target, so no totem pops and the whole burst only chips health.
+     */
+    public static List<Double> build(int totemsWanted, double maxH, Mode mode,
+                                     List<String> listHeights, double base, double inc, double step,
+                                     double minH) {
+        double floor = Math.max(0.05, minH);
         double avail = Math.max(0, maxH);
-        if (avail < MIN_LETHAL) return List.of();
+        if (avail < floor) return List.of();
         double sep = Math.max(0.05, step);
 
         int want = Math.min(Math.max(1, totemsWanted), Combat.MAX_TOTEM_HITS);
-        int maxKills = (int) Math.floor((avail - MIN_LETHAL) / sep) + 1;
+        int maxKills = (int) Math.floor((avail - floor) / sep) + 1;
         int kills = Math.min(want + 1, maxKills);
         if (kills < 1) return List.of();
 
@@ -67,10 +79,10 @@ public final class BurstHeights {
             default -> {
                 // Even spread across the real headroom (same math as Combat.totemBypassHeights).
                 seeds = new ArrayList<>(kills);
-                double span = avail - MIN_LETHAL;
+                double span = avail - floor;
                 int denom = Math.max(1, kills - 1);
                 for (int i = 0; i < kills; i++) {
-                    seeds.add(MIN_LETHAL + (double) i * span / denom);
+                    seeds.add(floor + (double) i * span / denom);
                 }
             }
         }
@@ -80,7 +92,7 @@ public final class BurstHeights {
             // burst still reaches totemsWanted+1 distinct hits (capped by headroom later).
             double s = Math.max(sep, inc);
             while (seeds.size() < kills) {
-                double last = seeds.isEmpty() ? MIN_LETHAL - s : seeds.get(seeds.size() - 1);
+                double last = seeds.isEmpty() ? floor - s : seeds.get(seeds.size() - 1);
                 seeds.add(last + s);
             }
         }
@@ -88,10 +100,10 @@ public final class BurstHeights {
         // Escalation requires ascending order — sort, clamp, then push too-close hits up.
         Collections.sort(seeds);
         List<Double> out = new ArrayList<>(kills);
-        double prev = MIN_LETHAL - sep;
+        double prev = floor - sep;
         for (double h : seeds) {
             if (out.size() >= kills) break;
-            double v = Math.max(h, MIN_LETHAL);
+            double v = Math.max(h, floor);
             v = Math.max(v, prev + sep); // strictly greater fall than the previous hit
             if (v > avail + 1e-9) break; // no headroom left — burst is shorter (caller warns)
             out.add(v);

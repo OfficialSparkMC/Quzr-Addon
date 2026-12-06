@@ -6,12 +6,12 @@ import com.macekill.addon.modules.macekill.Combat;
 import meteordevelopment.meteorclient.events.entity.player.AttackEntityEvent;
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
+import meteordevelopment.meteorclient.mixininterface.IPlayerMoveC2SPacket;
 import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.friends.Friends;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.systems.modules.Modules;
 import meteordevelopment.meteorclient.utils.player.InvUtils;
-import meteordevelopment.meteorclient.mixininterface.IPlayerInteractEntityC2SPacket;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.LivingEntity;
@@ -19,8 +19,10 @@ import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.entity.player.PlayerInventory;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
-import net.minecraft.network.packet.c2s.play.ClientTickEndC2SPacket;
+import net.minecraft.network.packet.s2c.play.PlayerPositionLookS2CPacket;
 import net.minecraft.network.packet.c2s.play.PlayerInteractEntityC2SPacket;
+import meteordevelopment.meteorclient.mixininterface.IPlayerInteractEntityC2SPacket;
+import net.minecraft.network.packet.c2s.play.ClientTickEndC2SPacket;
 import net.minecraft.network.packet.c2s.play.PlayerMoveC2SPacket;
 import net.minecraft.network.packet.c2s.play.UpdateSelectedSlotC2SPacket;
 import net.minecraft.screen.slot.SlotActionType;
@@ -35,11 +37,6 @@ import java.util.List;
  * Smasher - totem-bypass mace smash triggered by the specific entity YOU hit (or that
  * another module sends an attack packet to). The smash is performed locally (vertical
  * VClip from your current position onto the hit entity) - no long-range teleport.
- *
- * Underground-safe: when buried under blocks with no clear air above the target, the
- * module builds fall distance with micro-downward packets (0.05 blocks each) from the
- * attack position down to just above the target's feet. Even a small fall distance
- * (&gt;1.5) triggers the mace smash bonus.
  */
 public class Smasher extends Module {
     // ==================== 设置组 ====================
@@ -92,9 +89,9 @@ public class Smasher extends Module {
             .name("Silent Swap").description("Swap to mace without sending a slot packet").defaultValue(false).build()
     );
 
-    private final Setting<Integer> fallPackets = sgExploit.add(new IntSetting.Builder()
-            .name("Fall Packets").description("Rotation-only packets (onGround=false) sent before each hit to prime the fake fall distance. Required to fake large falls on vanilla/strict servers; harmless on Paper. 0 = off.")
-            .defaultValue(4).min(0).max(17).sliderMax(17).build()
+    private final Setting<Boolean> pierceRoofs = sgExploit.add(new BoolSetting.Builder()
+            .name("Pierce Roofs").description("Teleport to a verified air pocket above the cave roof. The server validates the destination box, so this works on Paper/Spigot when the landing spot is clear; strict movement checks may reject it and the hit falls back to the cave headroom.")
+            .defaultValue(true).build()
     );
 
     // ---- 图腾绕过 ----
@@ -132,7 +129,7 @@ public class Smasher extends Module {
     );
 
     private final Setting<Integer> totemAttacks = sgTotem.add(new IntSetting.Builder()
-            .name("Totem Attacks").description("Number of drain attacks before the tick")
+            .name("Totem Attacks").description("Number of drain attacks before the kill")
             .defaultValue(4).min(1).max(15).sliderMax(15)
             .visible(totemBypass::get).build()
     );
@@ -201,6 +198,24 @@ public class Smasher extends Module {
     private int silentRevertSlot = -1;
     private boolean noMaceWarned = false;
 
+    // One client tick can move at most 180 blocks of fall on Paper. The per-packet
+    // speed cap grows with the packet index (10 blocks * i), but the server accepts at
+    // most ~20 move packets per tick and the final down packet must land at index <= 19
+    // (allowedPlayerTicks is 19 after the up packet). 180 is the safe ceiling.
+    private static final double MAX_ONE_TICK_FALL = 180.0;
+    // A burst hit costs 3 move packets (reset, up, down). Five hits (4 totems + kill)
+    // fit in 19 packets; more hits would force the first hit below the lethal range.
+    private static final int MAX_ONE_TICK_HITS = 5;
+    // A mace hit below ~60 blocks of fall is not reliably lethal through full armour,
+    // so it cannot be trusted to pop the first totem.
+    private static final double LETHAL_FIRST_HIT = 60.0;
+    private static final int MOVE_TAG = 1338;
+
+    private int tickPackets;
+    private float lastYaw, lastPitch;
+    private boolean suppressMovement;
+    private boolean serverCorrected;
+
     public static final int MAX_ATTACK_HEIGHT = 300;
 
     public Smasher() {
@@ -216,6 +231,8 @@ public class Smasher extends Module {
         }
         // Revert a pending silent-swap server selection so the slot stays in sync.
         revertSilentSwap();
+        suppressMovement = false;
+        serverCorrected = false;
         phase = Phase.IDLE;
         target = null;
         pendingTarget = null;
@@ -251,13 +268,12 @@ public class Smasher extends Module {
     }
 
     // Injection: any module that sends an attack packet on an entity triggers the smash too.
-    // Yarn 1.21.11: the attack is PlayerInteractEntityC2SPacket; Meteor's
-    // IPlayerInteractEntityC2SPacket accessor resolves the target.
     @EventHandler
     private void onPacketSend(PacketEvent.Send event) {
         if (phase != Phase.IDLE) return;
         if (!(event.packet instanceof PlayerInteractEntityC2SPacket pkt)) return;
         if (!isAttackPacket(pkt)) return;
+        if (mc.world == null) return;
         Entity e = ((IPlayerInteractEntityC2SPacket) pkt).meteor$getEntity();
         if (!(e instanceof LivingEntity le)) return;
         if (!hitCheck(le)) return;
@@ -285,6 +301,26 @@ public class Smasher extends Module {
         }
     }
 
+    // While the smash drives the server position, cancel the vanilla client's own move
+    // packets (they would drag the server back to the real position and reset fall
+    // distance). Our packets are tagged so they pass through.
+    @EventHandler
+    private void onMovementSend(PacketEvent.Send event) {
+        if (!suppressMovement) return;
+        if (!(event.packet instanceof PlayerMoveC2SPacket p)) return;
+        if (((IPlayerMoveC2SPacket) p).meteor$getTag() == MOVE_TAG) return;
+        event.setCancelled(true);
+    }
+
+    // The server rejected one of our moves and snapped us back. Stop sending more and
+    // let the return phase start from the position vanilla just applied to the client.
+    @EventHandler
+    private void onPositionCorrection(PacketEvent.Receive event) {
+        if (phase == Phase.IDLE) return;
+        if (!(event.packet instanceof PlayerPositionLookS2CPacket)) return;
+        serverCorrected = true;
+    }
+
     @EventHandler
     private void onTick(TickEvent.Pre event) {
         if (mc.player == null || mc.world == null) return;
@@ -301,7 +337,9 @@ public class Smasher extends Module {
                     pendingTarget = null;
                     if (checkAndSwapWeapon()) {
                         originalPos = new Vec3d(mc.player.getX(), mc.player.getY(), mc.player.getZ());
+                        lastSentX = originalPos.x;
                         lastSentY = originalPos.y;
+                        lastSentZ = originalPos.z;
                         attackCount = 0;
                         preHealth = t.getHealth() + t.getAbsorptionAmount();
                         target = t;
@@ -327,6 +365,14 @@ public class Smasher extends Module {
     private void runSmash() {
         if (target == null) { resetState(); return; }
 
+        // Take over movement. The vanilla client's own move packets are suppressed until
+        // the smash ends; ours carry MOVE_TAG and pass through the handler.
+        tickPackets = 0;
+        suppressMovement = true;
+        serverCorrected = false;
+        lastYaw = mc.player.getYaw();
+        lastPitch = mc.player.getPitch();
+
         if (disableWhenBlocked.get() && isBlocked(target)) {
             info("Target is blocking/invulnerable/creative — smash skipped.");
             revertSilentSwap();
@@ -334,52 +380,90 @@ public class Smasher extends Module {
             return;
         }
 
+        // Aim once: the rotation is sent as the first filler packet inside the burst so
+        // it is counted against the same server tick's packet budget.
+        if (rotate.get()) {
+            lastYaw = getYawTo(target);
+            lastPitch = getPitchTo(target);
+        }
+
         if (totemBypass.get() && target instanceof PlayerEntity p
                 && (!detectTotem.get() || targetHasTotem(p))) {
             int totems = totemsToPop.get();
             if (detectTotem.get()) totems = Math.min(totems, countTotems(p));
 
-            // Accurate count: exactly `totemsToPop` totems -> `totemsToPop` + 1 killing hits
-            // (BurstHeights appends one kill hit); nothing extra, capped at MAX_TOTEM_HITS.
+            // Accurate count: exactly N totems -> N + 1 killing hits (BurstHeights
+            // appends one kill hit); nothing extra.
             totems = Math.min(totems, Combat.MAX_TOTEM_HITS);
-            // AutoTotem re-equips between ticks, so the whole strictly-escalating hit list
-            // MUST land in a single tick (one mace smash) or the target always survives.
-            // Find the drop column FIRST so we know the actual clear headroom above the
-            // target (worldTop is open-sky only; underground uses real ceiling height).
-            Vec3d burstColumn = findDropColumn(target, MAX_ATTACK_HEIGHT);
-            double actualMaxH = highestClearY(burstColumn.x, burstColumn.z,
-                    burstColumn.y, Math.min(target.getY() + MAX_ATTACK_HEIGHT, Combat.worldTop(mc) - 1))
-                    - burstColumn.y;
-            int maxH = Math.min(Combat.MAX_TOTEM_HITS, (int) Math.floor(actualMaxH));
-            if (maxH < 8) maxH = 8;
-            List<Double> all = BurstHeights.build(totems, maxH, burstMode(),
-                drainHeights.get(), baseDrainHeight.get(), heightIncrement.get(), heightStep.get());
+
+            // A totem burst MUST land in one server tick: AutoTotem re-equips between
+            // ticks, so a hit that slips into the next tick hits a fresh totem.
+            // One tick fits MAX_ONE_TICK_HITS hits (3 move packets each: reset, up,
+            // down); cap the requested totems to what can actually land.
+            int fit = MAX_ONE_TICK_HITS - 1;
+            if (totems > fit) {
+                warning("Can only pop %d totem(s) in one tick here (requested %d); AutoTotem would re-equip between ticks.", fit, totems);
+                totems = fit;
+            }
+
+            // The usable fall is the player's own column: clear cave headroom plus,
+            // when Pierce Roofs is on, an endpoint-verified air pocket above the roof.
+            // Cap it to what one tick's move-packet budget can reach.
+            double maxFall = Math.min(maxFallHeight(lastSentY), MAX_ONE_TICK_FALL);
+            if (maxFall < 6.0) {
+                warning("Only %.1f blocks of headroom here - not enough for a totem burst. Doing a single smash.", maxFall);
+                attackOnce(target, Math.max(1.0, maxFall));
+                finishAttack();
+                return;
+            }
+
+            // Packet plan for H hits: fillers, then per hit reset + up + down.
+            //   hit 1 up at filler+2, hit k up at filler+3k-1, last down at filler+3H.
+            // The last down must be <= 19, so filler <= 19 - 3H. The per-hit speed
+            // cap is 10 * packetIndex, hence the first/last caps below.
+            int hits = totems + 1;
+            int fillers = Math.max(0, 19 - 3 * hits);
+            int firstCap = 10 * (fillers + 2);
+            int lastCap = 10 * (fillers + 3 * hits - 1);
+            // Spread the burst across the real headroom. Start at the first packet cap
+            // when there is room; otherwise start at the lethal floor so the first hit
+            // can still pop a totem.
+            double floor = maxFall >= firstCap ? firstCap : Math.min(LETHAL_FIRST_HIT, maxFall);
+            double avail = Math.min(lastCap, maxFall);
+            if (avail < floor) avail = floor;
+
+            List<Double> all = BurstHeights.build(totems, avail, burstMode(),
+                drainHeights.get(), baseDrainHeight.get(), heightIncrement.get(), heightStep.get(), floor);
             // If headroom can't fit totems + 1 hits (pop + kill), reduce totems so we at
             // least get a kill hit. Better to pop fewer totems and kill than pop all and
             // leave the target alive.
             if (all.size() < totems + 1 && totems > 1) {
                 totems = all.size() - 1;
                 if (totems < 1) totems = 1;
-                all = BurstHeights.build(totems, maxH, burstMode(),
-                    drainHeights.get(), baseDrainHeight.get(), heightIncrement.get(), heightStep.get());
+                all = BurstHeights.build(totems, avail, burstMode(),
+                    drainHeights.get(), baseDrainHeight.get(), heightIncrement.get(), heightStep.get(), floor);
             }
             if (all.isEmpty()) {
                 error("Failed to build totem-bypass hit list.");
             } else if (all.size() < totems + 1) {
                 warning("Can only pop ~%d totem(s) here (headroom limited)", all.size() - 1);
+            } else if (all.get(0) < LETHAL_FIRST_HIT) {
+                warning("First hit only %.1f blocks of fall - it may not pop a totem against full armour. Need more headroom or Pierce Roofs.", all.get(0));
             }
-            warnBurstPackets(all);
             checkMaceDurability(all.size());
-            boolean first = true;
+            int sent = 0;
             for (double h : all) {
-                attackOnce(target, h, first, burstColumn);
-                first = false;
-                // Send a tick-end after every hit so the server resets its move-packet
-                // counter and doesn't drop mid-burst hits ('moved too quickly').
-                mc.getNetworkHandler().sendPacket(new ClientTickEndC2SPacket());
+                if (tickPackets >= 19) break;
+                if (!attackOnce(target, h)) break;
+                sent++;
             }
-            // Close the movement batching after the last hit as well.
-            mc.getNetworkHandler().sendPacket(new ClientTickEndC2SPacket());
+            if (sent < all.size()) {
+                warning("Only %d of %d burst hits fit in one tick; reduce Totems To Pop or Height Step.", sent, all.size());
+            }
+            // A successful mace hit resets fall distance, but a rejected hit would not.
+            // Nudge upward inside the same burst so the server never lands us with the
+            // accumulated fall distance.
+            resetFallNudge();
             // Silent-swap fix: revert the server slot IMMEDIATELY after the burst.
             revertSilentSwap();
             finishAttack();
@@ -392,6 +476,7 @@ public class Smasher extends Module {
     private void doAttack(LivingEntity target, int height, boolean isFinal) {
         attackOnce(target, height);
         if (isFinal) {
+            resetFallNudge();
             finishAttack();
         } else {
             delayTicks = 0;
@@ -399,127 +484,118 @@ public class Smasher extends Module {
         }
     }
 
-    private void attackOnce(LivingEntity target, double height) {
-        attackOnce(target, height, true, null);
-    }
+    private boolean attackOnce(LivingEntity target, double height) {
+        if (mc.player == null || mc.world == null || mc.getNetworkHandler() == null || height < 1) return false;
+        if (serverCorrected || tickPackets >= 19) return false;
 
-    // primeFall: when true, send the rotation-only "stay" packets that seed the fake fall distance.
-    // Only the FIRST hit of a totem-bypass burst needs this - re-sending it on every hit wastes the
-    // per-tick move-packet budget and causes later hits to be dropped (so only the first totem pops).
-    private void attackOnce(LivingEntity target, double height, boolean primeFall) {
-        attackOnce(target, height, primeFall, null);
-    }
+        // Attack from the player's own column: they already hit the target from here,
+        // so it is within reach and needs no horizontal move through cave walls.
+        double x = lastSentX, z = lastSentZ;
+        double attackY = lastSentY;
+        double worldTop = Combat.worldTop(mc) - 1;
+        double requestedTop = Math.min(Math.min(attackY + height, worldTop), attackY + MAX_ONE_TICK_FALL);
+        if (requestedTop <= attackY + 0.01) return false;
 
-    // column: pre-scanned drop column for bursts (null = scan now). The world does not change
-    // mid-tick, so one scan serves the whole burst and saves ~1M block lookups on 198-bursts.
-    private void attackOnce(LivingEntity target, double height, boolean primeFall, Vec3d column) {
-        if (mc.player == null || mc.world == null || mc.getNetworkHandler() == null || height < 1) return;
+        // Highest clear, contiguous-air Y in this column (just below the first ceiling).
+        double caveCeiling = highestClearY(x, z, attackY, worldTop);
+        boolean roofed = caveCeiling < worldTop - 0.01;
+        double top;
 
-        double ty = target.getY();
-        Vec3d drop = column != null ? column : findDropColumn(target, height);
-        double tx = drop.x, tz = drop.z, attackY = drop.y;
-
-        // UNDERGROUND-SAFE: teleport packets are not a free pass through rock - a packet that
-        // lands inside a block is rejected by the server (you are snapped back), which would lose
-        // the fall and kill the smash. The drop column has a free ATTACK position (see
-        // findDropColumn). The ASCENT height is requested as ty+height, but clamped to the
-        // highest clear, contiguous-air Y in that same column below any ceiling/roof.
-        // Underground we can't rise above rock; we rise into the clear headroom that actually
-        // exists so the fall still builds. Never emit a packet inside a block.
-        double requestedTop = Math.min(ty + height, Combat.worldTop(mc) - 1);
-        double tpY = highestClearY(tx, tz, attackY, requestedTop);
-
-        if (rotate.get()) {
-            float yaw = getYawTo(target);
-            float pitch = getPitchTo(target);
-            mc.getNetworkHandler().sendPacket(
-                    new PlayerMoveC2SPacket.LookAndOnGround(yaw, pitch, false, false));
-        }
-
-        // Prime the fake fall: report onGround=false (rotation-only, same position). Sending it with
-        // onGround=true (e.g. while standing) would RESET the fall and the smash would deal no bonus.
-        // Only done when primeFall is set (first hit of a burst) to save packets.
-        if (primeFall) {
-            for (int i = 0; i < fallPackets.get(); i++) {
-                mc.getNetworkHandler().sendPacket(
-                        new PlayerMoveC2SPacket.LookAndOnGround(mc.player.getYaw(), mc.player.getPitch(), false, false));
-            }
-        }
-
-        // Up, then drop onto the target.
-        // - The ASCENT is two-part: horizontal to the best column at attackY (where air is
-        //   guaranteed near the target), then vertical rise inside that column to its clear
-        //   ceiling. Never straight-lines through rock.
-        // - The DESCENT is stepped down in <= moveDistance increments; block-intersecting
-        //   steps skip thin roofs / pass thick rock in-cap so the fall is preserved.
-        Vec3d start = new Vec3d(mc.player.getX(), mc.player.getY(), mc.player.getZ());
-        stepMove(start, new Vec3d(tx, attackY, tz));
-        stepMove(new Vec3d(tx, attackY, tz), new Vec3d(tx, tpY, tz));
-        stepMoveDown(tx, tpY, attackY, tz);
-        lastSentX = tx;
-        lastSentY = attackY;
-        lastSentZ = tz;
-
-        // Build additional fall distance with micro-downward packets when headroom above
-        // the target is small (e.g. buried under blocks). Falls from attackY down toward
-        // target's feet in 0.05 block increments, accumulating server-side fallDistance
-        // without needing open sky above. Enough fall (&gt;1.5) triggers mace smash bonus.
-        buildFallDistanceMicro(tx, tz, attackY, ty);
-
-        sendAttack(target);
-        // Close movement batching so the server processes every burst packet this tick
-        // (1.21.11: avoids 'moved too quickly' drops when sending many move packets in one tick).
-        mc.getNetworkHandler().sendPacket(new ClientTickEndC2SPacket());
-    }
-
-    // Interpolate a move from->to in steps no larger than moveDistance on any axis. Used for both the
-    // vertical VClip and the horizontal teleport to the target, so no single packet exceeds the
-    // server's per-packet move cap.
-    private void stepMove(Vec3d from, Vec3d to) {
-        double step = Math.min(moveDistance.get(), 99);
-        double dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
-        double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-        int steps = Math.max(1, (int) Math.ceil(dist / step));
-        for (int i = 1; i <= steps; i++) {
-            double t = (double) i / steps;
-            double x = from.x + dx * t;
-            double y = from.y + dy * t;
-            double z = from.z + dz * t;
-            mc.getNetworkHandler().sendPacket(
-                    new PlayerMoveC2SPacket.PositionAndOnGround(x, y, z, false, false));
-            lastSentX = x;
-            lastSentY = y;
-            lastSentZ = z;
-        }
-    }
-
-    // Step DOWN from (x, fromY, z) to (x, toY, z) in <= moveDistance increments. Every
-    // packet stays inside the per-packet move cap; block-intersecting steps skip thin
-    // roofs / pass thick rock in-cap so the fall is preserved.
-    private void stepMoveDown(double x, double fromY, double toY, double z) {
-        double step = Math.min(moveDistance.get(), 99);
-        double y = fromY;
-        int guard = 0;
-        while (y > toY + 1e-6 && guard++ < 10000) {
-            double next = y - step;
-            if (next < toY) next = toY;
-            if (hitboxBlocked(x, next, z)) {
-                double clear = firstClearBelow(x, next, z, toY);
-                if (clear > toY && (y - clear) <= step + 1e-6) {
-                    y = clear; // thin roof: skip past it, still one in-cap packet
-                } else {
-                    y = next; // thick rock: straight through, in-cap
-                }
+        if (roofed && pierceRoofs.get()) {
+            // First clear player position above the roof. The server validates the
+            // destination box, not the straight path, so a vertical clipped move is
+            // accepted when the destination is clear (Paper's moved-wrongly check only
+            // fails on horizontal clipping).
+            double aboveRoof = firstClearAbove(x, z, caveCeiling + 0.5, worldTop);
+            if (aboveRoof <= caveCeiling + 0.01 || aboveRoof > attackY + MAX_ONE_TICK_FALL) {
+                // Solid to the build limit, or the first air pocket is beyond this
+                // tick's packet reach: stay inside the cave.
+                roofed = false;
+                top = Math.min(requestedTop, caveCeiling);
             } else {
-                y = next;
+                // Never fall less than the first clear pocket above the roof; then climb
+                // only through contiguous clear air so the destination is verified.
+                top = highestClearY(x, z, aboveRoof, Math.min(requestedTop, worldTop));
+                if (top <= aboveRoof + 0.01) top = aboveRoof;
             }
-            mc.getNetworkHandler().sendPacket(
-                    new PlayerMoveC2SPacket.PositionAndOnGround(x, y, z, false, false));
-            lastSentX = x;
-            lastSentY = y;
-            lastSentZ = z;
-            if (Math.abs(y - toY) < 1e-6) break;
+        } else {
+            roofed = false;
+            top = Math.min(requestedTop, caveCeiling);
         }
+
+        double fall = top - attackY;
+        if (fall < 1.5) {
+            // No headroom at all (buried / 2-high tunnel): salvage a few blocks of fall
+            // with tiny down packets toward the target's feet.
+            buildFallDistanceMicro(x, z, attackY, target.getY());
+            sendAttack(target);
+            return true;
+        }
+
+        // Packet plan on Paper: the per-packet speed cap is 10 blocks * i, where i is
+        // the move packet index within the server tick. The reset (zero-delta
+        // StatusOnly) restores allowedPlayerTicks to 20 and passes at any index. The
+        // up must be at index >= ceil(fall/10); the down at up+1 must be <= 19 because
+        // the up decrements the allowed budget. Fillers raise the index for free
+        // (rotation packets do not move, so d7 = 0).
+        int needUp = (int) Math.ceil(fall / 10.0);
+        int resetIndex = Math.max(tickPackets + 1, needUp - 1);
+        // Always send the aim rotation first when the burst starts, even for a short
+        // fall (filler packets are free: they do not move, so d7 = 0).
+        if (tickPackets == 0 && rotate.get()) resetIndex = Math.max(resetIndex, 2);
+        if (resetIndex + 2 > 19) return false; // no packet budget left for this hit
+        int filler = resetIndex - tickPackets - 1;
+        for (int k = 0; k < filler; k++) sendRot(lastYaw, lastPitch);
+
+        sendStay();             // index resetIndex: refresh the tick budget
+        sendPos(x, top, z);     // index resetIndex + 1: up, cap 10*(resetIndex+1)
+        sendPos(x, attackY, z); // index resetIndex + 2: down, adds fall distance
+        sendAttack(target);
+        return true;
+    }
+
+    // After the burst, reset the server's fall distance while still inside the tick:
+    // a tiny upward move is a movedUpwards packet, which clears fallDistance. Without
+    // it a rejected final hit would land us with the full accumulated fall.
+    private void resetFallNudge() {
+        if (mc.getNetworkHandler() == null || serverCorrected || tickPackets >= 19) return;
+        sendPos(lastSentX, lastSentY + 0.1, lastSentZ);
+    }
+
+    private void sendPos(double x, double y, double z) {
+        if (mc.getNetworkHandler() == null) return;
+        PlayerMoveC2SPacket.PositionAndOnGround p = new PlayerMoveC2SPacket.PositionAndOnGround(x, y, z, false, false);
+        ((IPlayerMoveC2SPacket) p).meteor$setTag(MOVE_TAG);
+        mc.getNetworkHandler().sendPacket(p);
+        // 26.3 allows only one position packet per server tick unless the client tick
+        // is closed; the smash sends several, so close every one.
+        mc.getNetworkHandler().sendPacket(new ClientTickEndC2SPacket());
+        lastSentX = x;
+        lastSentY = y;
+        lastSentZ = z;
+        tickPackets++;
+    }
+
+    private void sendRot(float yaw, float pitch) {
+        if (mc.getNetworkHandler() == null) return;
+        PlayerMoveC2SPacket.LookAndOnGround p =
+                new PlayerMoveC2SPacket.LookAndOnGround(yaw, pitch, false, false);
+        ((IPlayerMoveC2SPacket) p).meteor$setTag(MOVE_TAG);
+        mc.getNetworkHandler().sendPacket(p);
+        lastYaw = yaw;
+        lastPitch = pitch;
+        tickPackets++;
+    }
+
+    // Zero-delta packet: on Paper this resets allowedPlayerTicks to 20 without moving,
+    // which lets a long burst keep sending moves without hitting the packet cliff.
+    private void sendStay() {
+        if (mc.getNetworkHandler() == null) return;
+        PlayerMoveC2SPacket.OnGroundOnly p =
+                new PlayerMoveC2SPacket.OnGroundOnly(false, false);
+        ((IPlayerMoveC2SPacket) p).meteor$setTag(MOVE_TAG);
+        mc.getNetworkHandler().sendPacket(p);
+        tickPackets++;
     }
 
     private boolean hitboxBlocked(double x, double y, double z) {
@@ -537,76 +613,6 @@ public class Smasher extends Module {
             }
         }
         return false;
-    }
-
-    private double firstClearBelow(double x, double y, double z, double floorY) {
-        double yy = y;
-        while (yy > floorY) {
-            if (!hitboxBlocked(x, yy, z)) return yy;
-            yy -= 0.5;
-        }
-        return floorY;
-    }
-
-    // Find where to drop onto the target. Scans columns near the target and picks the one
-    // with the MOST headroom above it (highest clear Y) — underground this finds cave shafts
-    // / openings going up so the fall (and mace damage) is maximized instead of being capped
-    // by the target's own low ceiling.
-    //
-    // Returns a column with a clear attack position (just above target's head) and usable
-    // headroom above it. Falls back to target's own column if nothing better exists.
-    private Vec3d findDropColumn(LivingEntity target, double height) {
-        double ty = target.getY();
-        int topY = (int) Math.floor(Math.min(ty + height, Combat.worldTop(mc) - 1));
-        int cx = (int) Math.floor(target.getX());
-        int cz = (int) Math.floor(target.getZ());
-
-        Vec3d best = null;
-        double bestFall = 0.0;
-        for (int dx = -5; dx <= 5; dx++) {
-            for (int dz = -5; dz <= 5; dz++) {
-                if (Math.hypot(dx, dz) > 4.5) continue; // keep within mace attack reach
-                int x = cx + dx, z = cz + dz;
-                double ax = x + 0.5, az = z + 0.5;
-                // Lowest clear spot just above target's head (maximizes fall distance)
-                double ay = findAttackPosition(ax, az, target);
-                if (ay < 0) continue; // no clear space near target in this column
-                // How high can we rise in this column before hitting a ceiling?
-                double riseTop = highestClearY(ax, az, ay, topY);
-                double fall = riseTop - ay;
-                if (fall < 0.0) continue; // no usable headroom at all
-                if (fall > bestFall) {
-                    bestFall = fall;
-                    best = new Vec3d(ax, ay, az);
-                }
-            }
-        }
-        // Fallback: attack from just above target's own column head, even with little headroom.
-        if (best == null) {
-            double ay = findAttackPosition(target.getX() + 0.5, target.getZ() + 0.5, target);
-            if (ay >= 0) return new Vec3d(target.getX() + 0.5, ay, target.getZ() + 0.5);
-            return new Vec3d(target.getX(), target.getY() + target.getHeight() + 0.1, target.getZ());
-        }
-        return best;
-    }
-
-    // Find the LOWEST clear position just above the target's head (maximizes fall distance).
-    // Scans upward from target's head level so we start as close to the target as possible.
-    private double findAttackPosition(double x, double z, LivingEntity target) {
-        double ty = target.getY();
-        double headY = ty + target.getHeight(); // ~1.8 for player
-        double reachLimit = ty + 12.0; // don't scan unreasonably high
-        for (double y = headY; y <= reachLimit; y += 0.5) {
-            if (!hitboxBlocked(x, y, z)) {
-                // Check attack reach (horizontal distance to target)
-                double cx = target.getX(), cz = target.getZ();
-                double dx = x - cx, dz = z - cz;
-                if (dx * dx + dz * dz <= 2.9 * 2.9) {
-                    return y;
-                }
-            }
-        }
-        return -1;
     }
 
     // Highest clear, contiguous-air Y in column (x,z) reachable from fromY upward without
@@ -634,28 +640,57 @@ public class Smasher extends Module {
         return best;
     }
 
+    // The maximum fall distance this column can offer: the full requested height when the
+    // column is open or has a clear air pocket above the roof, otherwise the contiguous
+    // cave headroom (when Pierce Roofs is off or no pocket exists).
+    private double maxFallHeight(double attackY) {
+        if (mc.player == null || mc.world == null) return 0;
+        double x = lastSentX, z = lastSentZ;
+        double worldTop = Combat.worldTop(mc) - 1;
+        double requestedTop = Math.min(Math.min(attackY + MAX_ATTACK_HEIGHT, worldTop), attackY + MAX_ONE_TICK_FALL);
+        if (requestedTop <= attackY + 0.01) return 0;
+        double caveTop = highestClearY(x, z, attackY, worldTop);
+        if (caveTop >= worldTop - 0.01) return requestedTop - attackY;
+        if (!pierceRoofs.get()) return Math.max(0, Math.min(caveTop, requestedTop) - attackY);
+        double aboveRoof = firstClearAbove(x, z, caveTop + 0.5, worldTop);
+        if (aboveRoof > caveTop + 0.01 && aboveRoof <= attackY + MAX_ONE_TICK_FALL) {
+            double top = highestClearY(x, z, aboveRoof, Math.min(requestedTop, worldTop));
+            if (top <= aboveRoof + 0.01) top = aboveRoof;
+            return Math.max(0, top - attackY);
+        }
+        return Math.max(0, Math.min(caveTop, requestedTop) - attackY);
+    }
+
+    // First clear player position at or above fromY (used to find the air pocket just
+    // above a cave roof). Returns fromY - 1 when the column is solid to the build limit.
+    private double firstClearAbove(double x, double z, double fromY, double maxY) {
+        double limit = Math.min(maxY, Combat.worldTop(mc) - 1);
+        for (double y = fromY; y <= limit + 1e-6; y += 0.5) {
+            if (!hitboxBlocked(x, y, z)) return y;
+        }
+        return fromY - 1.0;
+    }
+
     // Send a burst of tiny downward packets to accumulate fallDistance when there's little
     // or no headroom above the target (e.g. buried under blocks). Each packet moves down
     // fallStep blocks; small steps avoid "moved wrongly" / in-block rejection. We stop at
     // targetFeetY + fallFloor so we don't end up inside the target's hitbox.
-    //
-    // NOTE: fallDistance only updates once per server tick. This sends down packets in the
-    // current tick; the attack must be sent in the NEXT tick for fallDistance to be applied.
     private void buildFallDistanceMicro(double x, double z, double fromY, double targetFeetY) {
-        double fallStep = 0.05;
+        // 0.5-block steps: clear-air down moves are not clipped, so this is safe and
+        // needs far fewer packets than the old 0.05 steps (which could blow the tick).
+        double fallStep = 0.5;
         double fallFloor = targetFeetY + 0.1; // stop just above target's feet
         if (fromY <= fallFloor) return; // can't move down at all
         int steps = (int) Math.ceil((fromY - fallFloor) / fallStep);
+        if (steps > 8) steps = 8;
         double curY = fromY;
         for (int i = 1; i <= steps; i++) {
             double nextY = curY - fallStep;
             if (nextY < fallFloor) nextY = fallFloor; // don't go below target's feet
-            mc.getNetworkHandler().sendPacket(
-                    new PlayerMoveC2SPacket.PositionAndOnGround(x, nextY, z, false, false));
+            sendPos(x, nextY, z);
             curY = nextY;
             if (curY <= fallFloor) break;
         }
-        lastSentY = curY;
     }
 
     private void sendAttack(LivingEntity target) {
@@ -701,20 +736,24 @@ public class Smasher extends Module {
         }
 
         if (doReturn) {
-            double fromY = lastSentY;
-            double step = moveDistance.get();
+            // If the server rejected a move it has already snapped the client to the real
+            // position; start the descent from there instead of our last sent position.
+            double fromY = serverCorrected && mc.player != null ? mc.player.getY() : lastSentY;
+            double step = Math.max(1.0, Math.min(moveDistance.get(), 99));
             double total = originalPos.y - fromY;
             int steps = (int) Math.ceil(Math.abs(total) / step);
             if (steps < 1) steps = 1;
 
             for (int i = 1; i <= steps; i++) {
                 double y = fromY + total * i / steps;
-                mc.getNetworkHandler().sendPacket(
-                        new PlayerMoveC2SPacket.PositionAndOnGround(originalPos.x, y, originalPos.z, false, false));
+                if (i == steps) y = originalPos.y;
+                sendPos(originalPos.x, y, originalPos.z);
             }
 
-            mc.getNetworkHandler().sendPacket(
-                    new PlayerMoveC2SPacket.PositionAndOnGround(originalPos.x, originalPos.y, originalPos.z, true, false));
+            // Reset the server's fall distance with a tiny upward nudge before landing.
+            // Without this a rejected or missed smash would deal its fall distance to us.
+            sendPos(originalPos.x, originalPos.y + 0.05, originalPos.z);
+            sendPosOnGround(originalPos.x, originalPos.y, originalPos.z);
 
             if (mc.player != null) {
                 mc.player.setPos(originalPos.x, originalPos.y, originalPos.z);
@@ -728,6 +767,19 @@ public class Smasher extends Module {
         }
 
         resetState();
+    }
+
+    private void sendPosOnGround(double x, double y, double z) {
+        if (mc.getNetworkHandler() == null) return;
+        PlayerMoveC2SPacket.PositionAndOnGround p =
+                new PlayerMoveC2SPacket.PositionAndOnGround(x, y, z, true, false);
+        ((IPlayerMoveC2SPacket) p).meteor$setTag(MOVE_TAG);
+        mc.getNetworkHandler().sendPacket(p);
+        mc.getNetworkHandler().sendPacket(new ClientTickEndC2SPacket());
+        lastSentX = x;
+        lastSentY = y;
+        lastSentZ = z;
+        tickPackets++;
     }
 
     private void tickReturnDelay() {
@@ -755,6 +807,9 @@ public class Smasher extends Module {
         lastSentX = 0;
         lastSentY = 0;
         lastSentZ = 0;
+        tickPackets = 0;
+        suppressMovement = false;
+        serverCorrected = false;
     }
 
     // Silent-swap revert, extracted so the burst reverts IMMEDIATELY after the last hit
@@ -772,17 +827,7 @@ public class Smasher extends Module {
         return BurstHeights.Mode.SPREAD;
     }
 
-    // A 198-hit burst is thousands of move packets in ONE tick — only feasible on servers
-    // without packet limits. Estimate and warn so users raise Move Step instead of getting kicked.
-    private void warnBurstPackets(List<Double> heights) {
-        if (heights.size() < 10) return;
-        double step = Math.max(1.0, Math.min(moveDistance.get(), 99));
-        long total = 0;
-        for (double h : heights) total += 2L * (long) Math.ceil(h / step) + 2;
-        if (total > 1500) warning("Burst of %d hits ≈ %d packets in one tick — raise Move Step or expect a kick", heights.size(), total);
-    }
-
-    // A landed hit costs 1 mace durability (vanilla) — a 198-hit burst eats ~198 of it.
+    // A landed hit costs 1 mace durability (vanilla) — a long burst eats one per hit.
     // Warn before the burst instead of snapping the mace mid-fight (Unbreaking, e.g. via
     // ItemGiver, divides the loss; Detect Totem + a sane Totems To Pop shrinks the burst).
     private void checkMaceDurability(int hits) {
@@ -799,38 +844,37 @@ public class Smasher extends Module {
         if (mc.player == null) return Integer.MAX_VALUE;
         PlayerInventory inv = mc.player.getInventory();
         ItemStack mace = null;
-        if (maceSlot >= 0 && maceSlot < inv.size() && inv.getStack(maceSlot).getItem() == Items.MACE) {
+        if (maceSlot >= 0 && maceSlot < inv.size() && inv.getStack(maceSlot).isOf(Items.MACE)) {
             mace = inv.getStack(maceSlot);
-        } else if (inv.getStack(inv.getSelectedSlot()).getItem() == Items.MACE) {
+        } else if (inv.getStack(inv.getSelectedSlot()).isOf(Items.MACE)) {
             mace = inv.getStack(inv.getSelectedSlot());
         } else {
             for (int i = 0; i < 9; i++) {
-                if (inv.getStack(i).getItem() == Items.MACE) { mace = inv.getStack(i); break; }
+                if (inv.getStack(i).isOf(Items.MACE)) { mace = inv.getStack(i); break; }
             }
         }
-        if (mace == null) return Integer.MAX_VALUE;
-        if (!mace.isDamageable()) return Integer.MAX_VALUE;
+        if (mace == null || !mace.isDamageable()) return Integer.MAX_VALUE;
         return mace.getMaxDamage() - mace.getDamage();
     }
 
     // ==================== 武器切换 ====================
 
     private boolean checkAndSwapWeapon() {
-        originalSlot = mc.player.getInventory().getSelectedSlot();
+        originalSlot = getSelectedSlot();
         maceSwapBackSlot = -1;
 
         if (!autoSwitch.get()) return true;
 
         PlayerInventory inv = mc.player.getInventory();
 
-        if (inv.getStack(originalSlot).getItem() == Items.MACE) {
+        if (inv.getStack(originalSlot).isOf(Items.MACE)) {
             maceSlot = originalSlot;
             noMaceWarned = false;
             return true;
         }
 
         for (int i = 0; i < 9; i++) {
-            if (inv.getStack(i).getItem() == Items.MACE) {
+            if (inv.getStack(i).isOf(Items.MACE)) {
                 maceSlot = i;
                 noMaceWarned = false;
                 if (i != originalSlot) {
@@ -851,7 +895,7 @@ public class Smasher extends Module {
 
         int src = -1;
         for (int i = 9; i < inv.size(); i++) {
-            if (inv.getStack(i).getItem() == Items.MACE) {
+            if (inv.getStack(i).isOf(Items.MACE)) {
                 src = i;
                 break;
             }
@@ -909,7 +953,7 @@ public class Smasher extends Module {
         }
 
         if (ignoreNamed.get() && entity.hasCustomName()) return false;
-        if (!throughWalls.get()) { /* line-of-sight disabled for compatibility */ }
+        if (!throughWalls.get() && !mc.player.canSee(entity)) return false;
 
         return true;
     }
@@ -918,15 +962,16 @@ public class Smasher extends Module {
     // damage source, an invulnerable target, or a creative player is not worth the
     // teleport (the burst would be ignored and can leave you out of position).
     private boolean isBlocked(LivingEntity living) {
-        return living.isBlocking() || living.isInvulnerable()
+        return (living.isBlocking() && living.getRecentDamageSource() != null)
+            || living.isInvulnerable()
             || (living instanceof PlayerEntity cp && cp.isCreative());
     }
 
     // ==================== 高度计算 ====================
 
     private int getAttackHeight() {
-        // Mobs (sheep, cow, creeper, ...) are never totem-bypassed: use the full configured
-        // height so they die in a single hit.
+        // Mobs (sheep, cow, creeper, ...) are never totem-bypassed: pierce any roof and use the
+        // full configured height so they die in a single hit, even in a cave.
         if (!(target instanceof PlayerEntity)) {
             return maxPower.get() ? MAX_ATTACK_HEIGHT : Math.min(fallHeight.get(), MAX_ATTACK_HEIGHT);
         }
@@ -952,7 +997,9 @@ public class Smasher extends Module {
 
     // ==================== 反射 ====================
 
-    // Public inventory API — reads the selected hotbar slot.
+    // Public inventory API — the old getDeclaredField("selectedSlot") reflection used the
+    // Yarn name, which does not exist at runtime (intermediary), so reads returned 0 and
+    // silent-swap reverts sent the wrong slot. See macekill.PlayerInventory.
     private int getSelectedSlot() {
         if (mc.player == null) return 0;
         return mc.player.getInventory().getSelectedSlot();
@@ -970,11 +1017,8 @@ public class Smasher extends Module {
     private int countTotems(PlayerEntity player) {
         int n = 0;
         PlayerInventory inv = player.getInventory();
-        // Use inv.size() which covers all inventory slots (main + armor + offhand in Yarn 1.21.11).
-        // This catches totems held in off-hand as well as the main inventory.
-        int size = inv.size();
-        for (int i = 0; i < size; i++) {
-            if (inv.getStack(i).getItem() == Items.TOTEM_OF_UNDYING) n++;
+        for (int i = 0; i < inv.size(); i++) {
+            if (inv.getStack(i).isOf(Items.TOTEM_OF_UNDYING)) n++;
         }
         return n;
     }

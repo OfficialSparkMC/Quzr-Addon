@@ -26,7 +26,7 @@
 
 ## 1. Duplication — HIGH (maintenance)
 
-- `TpMace.java` (deleted 2026-11-18) vs `Smasher.java` (918): `attackOnce/stepMove/stepMoveDown/hitboxBlocked/
+- `TpMace.java` (deleted 2026-11-18) vs `Smasher.java` (894): `attackOnce/stepMove/stepMoveDown/hitboxBlocked/
   firstClearBelow/findDropColumn/sendAttack/finishAttack/returnToStart/resetState/checkAndSwapWeapon/
   swapMace/getYawTo/getPitchTo` were ~95% identical. Same for `getDrainHeights/parseHeight/countTotems`
   ×5 files, `getSelectedSlot/setSelectedSlot` ×7 files, totem-bypass prologue ×5 files.
@@ -121,10 +121,11 @@
 23. **OBSOLETE 2026-11-25 — friend checks inconsistent.** `TpMace:718-719` checked both `isFriend`
     and `shouldAttack`; `MaceAura:152` only `shouldAttack` (both modules deleted).
 24. **FIXED 2026-11-02 — `Smasher` (then `MaceAttect`) reflection.** `AttackEntityEvent.entity` is now read directly
-    (public field), and attack packets use `PlayerInteractEntityC2SPacket.handle(Handler)` plus
-    `IPlayerInteractEntityC2SPacket.meteor$getEntity()` — the yarn/intermediary field-name lookup
-    and its silent failure mode are gone. `MaceTotemFail`'s `Disable When Blocked` guard was also
-    added.
+    (public field), and 26.x attack packets use `ServerboundAttackPacket.entityId()` — the
+    yarn/intermediary field-name lookup and its silent failure mode are gone. (On the 1.21.11
+    branch the same module used `PlayerInteractEntityC2SPacket.handle(Handler)` +
+    `IPlayerInteractEntityC2SPacket.meteor$getEntity()`.) `MaceTotemFail`'s
+    `Disable When Blocked` guard was also added.
 
 ## 5. Packet-spam / ban risk — CRITICAL
 
@@ -215,7 +216,17 @@
     flag every smash exactly like UltraAura. One smash per `Attack Delay` ticks while the module
     is on; setting `Attack Delay` near 0 turns it into a continuous packet wall (no client-side
     limiter beyond the delay). Only one victim per attempt, no multi-target.
-45. **2026-11-18 / 2026-11-25 — modules deleted and renamed.** `TpMace`, `MaceMissLite`,
+45. **26.3 DELTA — `InfiniteReach` crack overlay.** Ported to the 26.3 official mappings:
+    yarn `ClientWorld.setBlockBreakingInfo` → `ClientLevel.destroyBlockProgress(int, BlockPos, int)`
+    (same semantics: stage `<0 || >=10` removes the crack, `0..9` shows it; vanilla calls it from
+    `MultiPlayerGameMode.getDestroyStage()` during `continueDestroyBlock`, remotely via
+    `ClientboundBlockDestructionPacket`); `BlockPos.ORIGIN` → `BlockPos.ZERO`;
+    `MinecraftClient.getNetworkHandler()` → `getConnection()`; `mc.world` → `mc.level`.
+    Packet CTORs verified against the 26.3 merged jar (`ServerboundPlayerActionPacket(Action,
+    BlockPos, Direction[, seq])`, `ServerboundUseItemOnPacket(hand, hit, seq)`); Meteor 26.3's
+    `BlockUtils.getBreakDelta(slot, state)` indexes the same `items` list `Inventory.getItem(0..8)`
+    does, so hotbar indices stay valid. Hover box unchanged (`Camera.position()`/`xRot()`/`yRot()`).
+46. **2026-11-18 / 2026-11-25 — modules deleted and renamed.** `TpMace`, `MaceMissLite`,
     `XinTpMace`, `MaceDMG`, `AntiAirMiss`, `AutoRise` and `AutoTotemToHotbar` were removed on
     2026-11-18; `MaceAura` and `NearestPlayerHUD` were removed on 2026-11-25. All were deleted
     as classes + `MaceKillAddon` imports/registrations. `MaceAttect` was renamed `Smasher` on
@@ -236,3 +247,20 @@
    done by deletion.
 5. PARTIAL 2026-09-25: SpearKill queue capped at 500. ~~AntiAirMiss~~ deleted 2026-11-18; still TODO: rate-limit Rise/Speed/MassTpa.
 6. TODO: Async `InvUtils.move` → tick-delayed attack; unify slot reflection into one tested helper.
+
+47. **Smasher single-tick/roof-pierce limits (26.3 rewrite).** The totem burst must land in one
+    server tick because AutoTotem re-equips between ticks. Paper/vanilla movement checks cap what
+    fits in one tick: ~20 move packets total, per-packet speed cap `10 * i` blocks (`i` = move
+    packet index within the tick), and `allowedPlayerTicks` decremented per moving packet (reset by
+    a zero-delta `StatusOnly` move packet; `ClientTickEndPacket` only clears per-tick position
+    flags, not the packet count). Smasher plans heights against this budget (<=180 blocks fall,
+    <=5 hits = 4 totems + kill). The down packet returns to the tick-start position so its `d7`
+    is 0 and the speed cap does not block the fall-distance accumulation.
+
+    Roof piercing is destination-validated: the server checks the destination AABB, not the
+    straight path, so a vertical move can land in a clear pocket above a roof. Stock Paper still
+    rejects clipped moves from clear air in survival (`fail && !level.noCollision(oldAABB)` and
+    `PlayerFailMoveEvent.CLIPPED_INTO_BLOCK` is not allowed by default), and vanilla also rejects
+    `moved wrongly` moves; strict anticheats reject teleports outright. In those cases Smasher
+    falls back to contiguous cave headroom and warns. A sealed cave with no clear pocket above the
+    roof cannot produce 150 blocks of fall on strict servers. Not in-game tested in this session.
