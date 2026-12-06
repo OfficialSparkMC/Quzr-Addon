@@ -524,9 +524,26 @@ public class Smasher extends Module {
         }
 
         double fall = top - attackY;
+        double landY = attackY;
+        // Low headroom (common in caves / 1-block roofs): extend the fall by landing lower
+        // than the start position when there is clear air below and we stay in attack reach.
+        if (fall < 30.0) {
+            double extraFloor = Math.max(target.getY() - 3.0, attackY - 12.0);
+            double probe = attackY;
+            while (probe - 0.5 >= extraFloor) {
+                double next = probe - 0.5;
+                if (hitboxBlocked(x, next, z)) break;
+                if (Math.abs(next - target.getY()) > 6.0 && next < target.getY()) break;
+                probe = next;
+            }
+            if (probe < landY) {
+                landY = probe;
+                fall = top - landY;
+            }
+        }
         if (fall < 1.5) {
             // No headroom at all (buried / 2-high tunnel): salvage a few blocks of fall
-            // with tiny down packets toward the target's feet.
+            // with tiny down packets toward/around the target.
             buildFallDistanceMicro(x, z, attackY, target.getY());
             sendAttack(target);
             return true;
@@ -549,7 +566,7 @@ public class Smasher extends Module {
 
         sendStay();             // index resetIndex: refresh the tick budget
         sendPos(x, top, z);     // index resetIndex + 1: up, cap 10*(resetIndex+1)
-        sendPos(x, attackY, z); // index resetIndex + 2: down, adds fall distance
+        sendPos(x, landY, z);   // index resetIndex + 2: down, adds fall distance
         sendAttack(target);
         return true;
     }
@@ -674,23 +691,29 @@ public class Smasher extends Module {
 
     // Send a burst of tiny downward packets to accumulate fallDistance when there's little
     // or no headroom above the target (e.g. buried under blocks). Each packet moves down
-    // fallStep blocks; small steps avoid "moved wrongly" / in-block rejection. We stop at
-    // targetFeetY + fallFloor so we don't end up inside the target's hitbox.
+    // fallStep blocks; small steps avoid "moved wrongly" / in-block rejection. We go as low
+    // as safely possible (clear air, still within attack reach of the target) to maximise fall.
     private void buildFallDistanceMicro(double x, double z, double fromY, double targetFeetY) {
         // 0.5-block steps: clear-air down moves are not clipped, so this is safe and
         // needs far fewer packets than the old 0.05 steps (which could blow the tick).
         double fallStep = 0.5;
-        double fallFloor = targetFeetY + 0.1; // stop just above target's feet
+        // Allow dropping below the target a bit to build more fall, but stay within rough
+        // attack reach and don't go absurdly far. Also never go below clear air.
+        double fallFloor = Math.max(targetFeetY - 3.0, fromY - 12.0);
         if (fromY <= fallFloor) return; // can't move down at all
         int steps = (int) Math.ceil((fromY - fallFloor) / fallStep);
-        if (steps > 8) steps = 8;
+        if (steps > 20) steps = 20;
         double curY = fromY;
         for (int i = 1; i <= steps; i++) {
+            if (tickPackets >= 18) break; // leave room for attack/cleanup packets
             double nextY = curY - fallStep;
-            if (nextY < fallFloor) nextY = fallFloor; // don't go below target's feet
+            if (nextY < fallFloor) nextY = fallFloor;
+            if (hitboxBlocked(x, nextY, z)) break; // don't move into blocks
+            // Keep within rough entity interaction reach of the target (vertical component matters).
+            if (Math.abs(nextY - targetFeetY) > 6.0 && nextY < targetFeetY) break;
             sendPos(x, nextY, z);
             curY = nextY;
-            if (curY <= fallFloor) break;
+            if (curY <= fallFloor + 1e-6) break;
         }
     }
 
