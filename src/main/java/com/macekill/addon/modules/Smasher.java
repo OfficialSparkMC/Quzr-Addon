@@ -390,10 +390,10 @@ public class Smasher extends Module {
         if (totemBypass.get() && target instanceof PlayerEntity p
                 && (!detectTotem.get() || targetHasTotem(p))) {
             int totems = totemsToPop.get();
-            if (detectTotem.get()) totems = Math.min(totems, countTotems(p));
 
-            // Accurate count: exactly N totems -> N + 1 killing hits (BurstHeights
-            // appends one kill hit); nothing extra.
+            // Detect Totem is only a gate (does the target hold one?), NOT a count:
+            // other players' inventories are not synced to the client, so using the
+            // visible count would under-count (usually 0/1) and skip/weaken the burst.
             totems = Math.min(totems, Combat.MAX_TOTEM_HITS);
 
             // A totem burst MUST land in one server tick: AutoTotem re-equips between
@@ -423,14 +423,14 @@ public class Smasher extends Module {
             // cap is 10 * packetIndex, hence the first/last caps below.
             int hits = totems + 1;
             int fillers = Math.max(0, 19 - 3 * hits);
-            int firstCap = 10 * (fillers + 2);
             int lastCap = 10 * (fillers + 3 * hits - 1);
-            // Spread the burst across the real headroom. Start at the first packet cap
-            // when there is room; otherwise start at the lethal floor so the first hit
-            // can still pop a totem.
-            double floor = maxFall >= firstCap ? firstCap : Math.min(LETHAL_FIRST_HIT, maxFall);
+            // Start as high as possible (up to the 60-block lethal opener) while still
+            // fitting all hits below the real headroom. Starting at maxFall when the
+            // headroom is short would collapse every hit onto one height (a single hit
+            // pops at most one totem).
+            double floor = Math.min(LETHAL_FIRST_HIT,
+                Math.max(BurstHeights.MIN_LETHAL, maxFall - (hits - 1) * heightStep.get()));
             double avail = Math.min(lastCap, maxFall);
-            if (avail < floor) avail = floor;
 
             List<Double> all = BurstHeights.build(totems, avail, burstMode(),
                 drainHeights.get(), baseDrainHeight.get(), heightIncrement.get(), heightStep.get(), floor);
@@ -1037,16 +1037,11 @@ public class Smasher extends Module {
     }
 
     private boolean targetHasTotem(PlayerEntity player) {
-        return countTotems(player) > 0;
-    }
-
-    private int countTotems(PlayerEntity player) {
-        int n = 0;
-        PlayerInventory inv = player.getInventory();
-        for (int i = 0; i < inv.size(); i++) {
-            if (inv.getStack(i).isOf(Items.TOTEM_OF_UNDYING)) n++;
-        }
-        return n;
+        // Other players' inventories are not synced to the client (only equipment is),
+        // so PlayerInventory is empty for them. A totem in either hand is the only
+        // reliable signal; AutoTotem users normally hold one in the offhand.
+        return player.getMainHandStack().isOf(Items.TOTEM_OF_UNDYING)
+            || player.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING);
     }
 
     private List<String> parsePlayerList() {
