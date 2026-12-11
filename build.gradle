@@ -40,6 +40,13 @@ processResources {
     }
 }
 
+// Name the distributable jar with the beta tag and Minecraft version,
+// e.g. Qazr-Addons-beta1.21.11.jar, instead of the mod version.
+tasks.named('remapJar') {
+    archiveVersion = ''
+    archiveClassifier = "beta${project.minecraft_version}"
+}
+
 def targetJavaVersion = 21
 tasks.withType(JavaCompile).configureEach {
     it.options.encoding = "UTF-8"
