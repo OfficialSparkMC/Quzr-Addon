@@ -49,6 +49,13 @@ processResources {
     }
 }
 
+// Name the distributable jar with the beta tag and Minecraft version,
+// e.g. qazr-addons-beta26.3.jar, instead of the mod version.
+tasks.named('jar') {
+    archiveVersion = ''
+    archiveClassifier = "beta${project.minecraft_version}"
+}
+
 java {
     sourceCompatibility = JavaVersion.VERSION_25
     targetCompatibility = JavaVersion.VERSION_25
