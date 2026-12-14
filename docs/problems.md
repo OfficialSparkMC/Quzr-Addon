@@ -254,8 +254,8 @@
     packet index within the tick), and `allowedPlayerTicks` decremented per moving packet (reset by
     a zero-delta `StatusOnly` move packet; `ClientTickEndPacket` only clears per-tick position
     flags, not the packet count). Smasher plans heights against this budget (<=180 blocks fall,
-    <=5 hits = 4 totems + kill). The down packet returns to the tick-start position so its `d7`
-    is 0 and the speed cap does not block the fall-distance accumulation.
+    <=3 hits = 2 totems + kill; see #48). The down packet returns to the tick-start position so
+    its `d7` is 0 and the speed cap does not block the fall-distance accumulation.
 
     Roof piercing is destination-validated: the server checks the destination AABB, not the
     straight path, so a vertical move can land in a clear pocket above a roof. Stock Paper still
@@ -264,3 +264,34 @@
     `moved wrongly` moves; strict anticheats reject teleports outright. In those cases Smasher
     falls back to contiguous cave headroom and warns. A sealed cave with no clear pocket above the
     roof cannot produce 150 blocks of fall on strict servers. Not in-game tested in this session.
+
+
+48. **Totem bypass delta-collapse (fixed 2026-12-14).** The burst heights were increasing, but the
+    server's hurt-resistance branch applies only the difference between consecutive *raw* damage
+    values: `applyDamage(raw - lastRaw); lastRaw = raw`, with armor and Protection applied to that
+    difference. The old `INCREMENTAL` planner seeded `base + i*increment` (default 4/8/12/16),
+    clamped every seed up to a fixed 60-block floor, and then pushed the list to 60/61/62/63/64.
+    Each hit therefore dealt almost the same post-armor chunk: no opener kill, at most one totem,
+    and the target survived at 1 HP (against full netherite + Protection IV the opener did not
+    even pop). A second bug made it worse: the low-headroom down-extension could land below the
+    burst's start Y, and the next hit used the moved `lastSentY`, shrinking the real fall and
+    failing the delta check.
+
+    The planner now estimates the target profile (health + absorption, armor, toughness,
+    Protection EPF from the four armor pieces, Resistance) and places every hit at the lowest
+    fall whose *effective* (post-armor/Protection/Resistance) delta beats the requirement: the
+    opener must kill through health + absorption; every later hit through a totem's 1 HP + 8
+    absorption. One tick can use at most two hand totems, so the burst is at most 2 pops + 1 kill
+    (3 hits); `Totems To Pop` above 2 is lowered on activate. The burst uses one fixed base Y,
+    disables the low-headroom down-extension, aborts on a height the column cannot realize, and
+    tries the disjoint cave interval and roof-pocket interval separately. The trigger's
+    `lastDamageTaken` is estimated from the held weapon, fall distance and a conservative 20-raw
+    floor; overestimating only asks for more height, while underestimating would shrink the
+    opener.
+
+    Remaining limits: a fall is capped at 180 blocks by the single-tick packet budget, so a very
+    large trigger smash (or Resistance II + full netherite) can leave too little raw span for the
+    last kill; the chat warning reports the predicted pops. Strict anticheats can reject the
+    moves outright (the no-damage warning reports that), and a raised shield blocks mace damage
+    entirely (mace smash is not in `bypasses_shield`; use MaceBreakerPro or turn off
+    `Disable When Blocked` only after the shield is gone).

@@ -13,12 +13,18 @@ import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.systems.modules.Modules;
 import meteordevelopment.meteorclient.utils.player.InvUtils;
 import meteordevelopment.orbit.EventHandler;
+import net.minecraft.core.Holder;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
 import net.minecraft.network.protocol.game.ServerboundAttackPacket;
 import net.minecraft.network.protocol.game.ServerboundClientTickEndPacket;
@@ -105,7 +111,7 @@ public class Smasher extends Module {
     );
 
     private final Setting<DrainMode> drainMode = sgTotem.add(new EnumSetting.Builder<DrainMode>()
-            .name("Drain Mode").description("Spread: even heights to pop N totems | List: custom list, extended upward | Incremental: base + step per hit")
+            .name("Drain Mode").description("Height shape. Required damage gaps are always enforced; Spread also uses the remaining headroom, List/Incremental treat their heights as minimums")
             .defaultValue(DrainMode.SPREAD).visible(totemBypass::get).build()
     );
 
@@ -116,44 +122,27 @@ public class Smasher extends Module {
     );
 
     private final Setting<Integer> baseDrainHeight = sgTotem.add(new IntSetting.Builder()
-            .name("Base Drain Height").description("Starting height for incremental drain attacks")
+            .name("Base Drain Height").description("Minimum starting height for incremental drain attacks")
             .defaultValue(4).min(1).max(50).sliderMax(50)
             .visible(() -> totemBypass.get() && drainMode.get() == DrainMode.INCREMENTAL).build()
     );
 
     private final Setting<Integer> heightIncrement = sgTotem.add(new IntSetting.Builder()
-            .name("Height Increment").description("Added height per drain attack")
+            .name("Height Increment").description("Minimum added height per drain attack; raised automatically when armor needs a bigger damage jump")
             .defaultValue(4).min(1).max(20).sliderMax(20)
             .visible(() -> totemBypass.get() && drainMode.get() == DrainMode.INCREMENTAL).build()
     );
 
-    private final Setting<Integer> totemAttacks = sgTotem.add(new IntSetting.Builder()
-            .name("Totem Attacks").description("Number of drain attacks before the kill")
-            .defaultValue(4).min(1).max(15).sliderMax(15)
-            .visible(totemBypass::get).build()
-    );
-
     private final Setting<Integer> totemsToPop = sgTotem.add(new IntSetting.Builder()
-            .name("Totems To Pop").description("How many totems to pop (1-198)")
-            .defaultValue(24).min(1).max(198).sliderMax(198)
+            .name("Totems To Pop").description("Totems to pop before the kill hit. Capped at 2: a living entity has two hands and can only use one death protector per damage hit, so a single-tick burst is at most 2 pops + 1 kill. Values above 2 are lowered on activate.")
+            .defaultValue(1).min(1).max(198).sliderMax(2)
             .visible(totemBypass::get).build()
     );
 
     private final Setting<Double> heightStep = sgTotem.add(new DoubleSetting.Builder()
-            .name("Height Step").description("Minimum separation between burst heights in blocks. 1.0 = classic 1-block steps; 0.5/0.25 packs big bursts with far fewer packets")
+            .name("Height Step").description("Minimum separation between burst heights. The planner raises it automatically when the target's armor needs a bigger raw damage jump")
             .defaultValue(1.0).min(0.25).max(2.0).sliderRange(0.25, 2.0)
             .visible(totemBypass::get).build()
-    );
-
-    private final Setting<Boolean> singleTick = sgTotem.add(new BoolSetting.Builder()
-            .name("Single Tick").description("Totem bypass always fires the whole hit list in one mace smash (required to beat AutoTotem)")
-            .defaultValue(true).visible(() -> false).build()
-    );
-
-    private final Setting<Integer> bypassHitsPerTick = sgTotem.add(new IntSetting.Builder()
-            .name("Hits Per Tick").description("Unused - totem bypass is always a single smash")
-            .defaultValue(1).min(1).max(20).sliderMax(20)
-            .visible(() -> false).build()
     );
 
     // ---- 目标过滤 ----
@@ -196,18 +185,28 @@ public class Smasher extends Module {
     private int maceSwapBackSlot = -1;
     private int silentRevertSlot = -1;
     private boolean noMaceWarned = false;
+    // Fall distance of the player and the raw damage estimate of the hit that opened
+    // the server's hurt-resistant window (lastDamageTaken).
+    private float triggerFall;
+    private double triggerRaw = BurstHeights.TRIGGER_RAW_FLOOR;
+    // The burst always measures falls from one fixed Y, so plan heights are real falls
+    // even after a low-headroom down packet. Only valid while bypassBurst is true.
+    private double burstBaseY;
+    private boolean bypassBurst;
+    // True when the current burst uses the air pocket above a cave roof instead of the
+    // contiguous cave headroom. attackOnce must not silently snap to the other side.
+    private boolean burstRoofPocket;
 
     // One client tick can move at most 180 blocks of fall on Paper. The per-packet
     // speed cap grows with the packet index (10 blocks * i), but the server accepts at
     // most ~20 move packets per tick and the final down packet must land at index <= 19
     // (allowedPlayerTicks is 19 after the up packet). 180 is the safe ceiling.
     private static final double MAX_ONE_TICK_FALL = 180.0;
-    // A burst hit costs 3 move packets (reset, up, down). Five hits (4 totems + kill)
-    // fit in 19 packets; more hits would force the first hit below the lethal range.
-    private static final int MAX_ONE_TICK_HITS = 5;
-    // A mace hit below ~60 blocks of fall is not reliably lethal through full armour,
-    // so it cannot be trusted to pop the first totem.
-    private static final double LETHAL_FIRST_HIT = 60.0;
+    // A living entity can use at most one death protector per damage hit and only has
+    // two hands, so a one-tick burst needs at most 2 pops + 1 kill. More heights would
+    // only hit a target that is already dead.
+    private static final int MAX_HAND_TOTEMS = 2;
+    private static final int MAX_ONE_TICK_HITS = MAX_HAND_TOTEMS + 1;
     private static final int MOVE_TAG = 1338;
 
     private int tickPackets;
@@ -219,6 +218,16 @@ public class Smasher extends Module {
 
     public Smasher() {
         super(MaceKillAddon.CATEGORY, "Smasher", "Mace totem-bypass smash triggered by your hit / an attack packet on a specific entity (no auto-TP)");
+    }
+
+    @Override
+    public void onActivate() {
+        // Migrate old configs: Totems To Pop used to allow 198, but only two hands can
+        // hold a totem, and AutoTotem refills between ticks - never inside one burst.
+        if (totemsToPop.get() > MAX_HAND_TOTEMS) {
+            totemsToPop.set(MAX_HAND_TOTEMS);
+            info("Totems To Pop lowered to %d: only the two hands can hold a totem in one tick.", MAX_HAND_TOTEMS);
+        }
     }
 
     @Override
@@ -263,6 +272,8 @@ public class Smasher extends Module {
         if (phase != Phase.IDLE) return;
         if (!(event.entity instanceof LivingEntity le)) return;
         if (!hitCheck(le)) return;
+        triggerFall = mc.player != null ? (float) mc.player.fallDistance : 0;
+        triggerRaw = estimateTriggerRaw();
         pendingTarget = le;
     }
 
@@ -276,7 +287,33 @@ public class Smasher extends Module {
         Entity e = mc.level.getEntity(pkt.entityId());
         if (!(e instanceof LivingEntity le)) return;
         if (!hitCheck(le)) return;
+        triggerFall = mc.player != null ? (float) mc.player.fallDistance : 0;
+        triggerRaw = estimateTriggerRaw();
         pendingTarget = le;
+    }
+
+    // Conservative estimate of the raw damage the trigger attack recorded as
+    // lastDamageTaken. The burst's first chunk is raw - lastRaw, so underestimating it
+    // is worse than overestimating: a too-small opener fails to pop, while a too-large
+    // estimate only makes the planner ask for more height.
+    private double estimateTriggerRaw() {
+        if (mc.player == null) return BurstHeights.TRIGGER_RAW_FLOOR;
+        double base;
+        try {
+            base = mc.player.getAttributeValue(Attributes.ATTACK_DAMAGE);
+        } catch (Throwable ignored) {
+            base = 6.0;
+        }
+        if (base <= 0) base = 6.0;
+        ItemStack held = mc.player.getMainHandItem();
+        double raw = base;
+        if (held.is(Items.MACE)) {
+            raw += BurstHeights.maceBonus(triggerFall);
+        }
+        // A falling attacker gets a critical hit (x1.5) on the item damage; the +8
+        // covers Sharpness/Smite and enchantment damage the attribute does not include.
+        if (triggerFall > 0 && !mc.player.onGround()) raw *= 1.5;
+        return Math.max(BurstHeights.TRIGGER_RAW_FLOOR, raw + 8.0);
     }
 
     // While the smash drives the server position, cancel the vanilla client's own move
@@ -367,76 +404,82 @@ public class Smasher extends Module {
 
         if (totemBypass.get() && target instanceof Player p
                 && (!detectTotem.get() || targetHasTotem(p))) {
-            int totems = totemsToPop.get();
-
-            // Detect Totem is only a gate (does the target hold one?), NOT a count:
-            // other players' inventories are not synced to the client, so using the
-            // visible count would under-count (usually 0/1) and skip/weaken the burst.
-            totems = Math.min(totems, Combat.MAX_TOTEM_HITS);
-
-            // A totem burst MUST land in one server tick: AutoTotem re-equips between
-            // ticks, so a hit that slips into the next tick hits a fresh totem.
-            // One tick fits MAX_ONE_TICK_HITS hits (3 move packets each: reset, up,
-            // down); cap the requested totems to what can actually land.
-            int fit = MAX_ONE_TICK_HITS - 1;
-            if (totems > fit) {
-                warning("Can only pop %d totem(s) in one tick here (requested %d); AutoTotem would re-equip between ticks.", fit, totems);
-                totems = fit;
-            }
+            // A living entity can use at most one death protector per damage hit and
+            // only has two hands. Detect Totem can lower the plan to the number of
+            // totems actually visible; otherwise trust the setting (capped by hands).
+            int visible = visibleTotemCount(p);
+            int wanted = Math.min(totemsToPop.get(), MAX_HAND_TOTEMS);
+            if (detectTotem.get()) wanted = Math.min(wanted, Math.max(1, visible));
 
             // The usable fall is the player's own column: clear cave headroom plus,
             // when Pierce Roofs is on, an endpoint-verified air pocket above the roof.
-            // Cap it to what one tick's move-packet budget can reach.
-            double maxFall = Math.min(maxFallHeight(lastSentY), MAX_ONE_TICK_FALL);
-            if (maxFall < 6.0) {
-                warning("Only %.1f blocks of headroom here - not enough for a totem burst. Doing a single smash.", maxFall);
-                attackOnce(target, Math.max(1.0, maxFall));
+            // Those are two disjoint intervals [0, caveFall] and [pocketFall, pocketMax]:
+            // a plan that needs more than the cave but less than the pocket cannot be
+            // flown, so try both and keep the better result.
+            BurstSpace space = burstSpace(lastSentY);
+            if (space.maxFall() < BurstHeights.MIN_BONUS_FALL + 1.0) {
+                warning("Only %.1f blocks of headroom here - not enough for a totem burst. Doing a single smash.", space.maxFall());
+                attackOnce(target, Math.max(1.0, space.maxFall()));
                 finishAttack();
                 return;
             }
 
-            // Packet plan for H hits: fillers, then per hit reset + up + down.
-            //   hit 1 up at filler+2, hit k up at filler+3k-1, last down at filler+3H.
-            // The last down must be <= 19, so filler <= 19 - 3H. The per-hit speed
-            // cap is 10 * packetIndex, hence the first/last caps below.
-            int hits = totems + 1;
-            int fillers = Math.max(0, 19 - 3 * hits);
-            int lastCap = 10 * (fillers + 3 * hits - 1);
-            // Start as high as possible (up to the 60-block lethal opener) while still
-            // fitting all hits below the real headroom. Starting at maxFall when the
-            // headroom is short would collapse every hit onto one height (a single hit
-            // pops at most one totem).
-            double floor = Math.min(LETHAL_FIRST_HIT,
-                Math.max(BurstHeights.MIN_LETHAL, maxFall - (hits - 1) * heightStep.get()));
-            double avail = Math.min(lastCap, maxFall);
+            // The planner enforces the damage jumps the server actually applies:
+            // each hit must beat the previous raw damage by enough that the
+            // post-armor/protection chunk kills through (health + absorption), then
+            // through 8 absorption + 1 HP for every totem. User heights are minimums.
+            BurstHeights.Profile profile = targetProfile(target);
+            BurstHeights.Plan plan = null;
+            boolean usePocket = false;
+            if (space.caveFall() >= BurstHeights.MIN_BONUS_FALL + 1.0) {
+                plan = BurstHeights.plan(wanted, MAX_ONE_TICK_HITS,
+                    new BurstHeights.Limits(space.caveFall(), 0, heightStep.get(), burstMode(),
+                        drainHeights.get(), baseDrainHeight.get(), heightIncrement.get()),
+                    profile);
+            }
+            if (space.hasPocket()) {
+                BurstHeights.Plan pocket = BurstHeights.plan(wanted, MAX_ONE_TICK_HITS,
+                    new BurstHeights.Limits(space.pocketMaxFall(), space.pocketFall(), heightStep.get(), burstMode(),
+                        drainHeights.get(), baseDrainHeight.get(), heightIncrement.get()),
+                    profile);
+                if (better(pocket, plan)) {
+                    plan = pocket;
+                    usePocket = true;
+                }
+            }
 
-            List<Double> all = BurstHeights.build(totems, avail, burstMode(),
-                drainHeights.get(), baseDrainHeight.get(), heightIncrement.get(), heightStep.get(), floor);
-            // If headroom can't fit totems + 1 hits (pop + kill), reduce totems so we at
-            // least get a kill hit. Better to pop fewer totems and kill than pop all and
-            // leave the target alive.
-            if (all.size() < totems + 1 && totems > 1) {
-                totems = all.size() - 1;
-                if (totems < 1) totems = 1;
-                all = BurstHeights.build(totems, avail, burstMode(),
-                    drainHeights.get(), baseDrainHeight.get(), heightIncrement.get(), heightStep.get(), floor);
+            if (plan == null || plan.heights().isEmpty()) {
+                warning("No totem-bypass plan fits in %.1f blocks of headroom - doing a single smash.", space.maxFall());
+                attackOnce(target, Math.max(1.0, space.maxFall()));
+                finishAttack();
+                return;
             }
-            if (all.isEmpty()) {
-                error("Failed to build totem-bypass hit list.");
-            } else if (all.size() < totems + 1) {
-                warning("Can only pop ~%d totem(s) here (headroom limited)", all.size() - 1);
-            } else if (all.get(0) < LETHAL_FIRST_HIT) {
-                warning("First hit only %.1f blocks of fall - it may not pop a totem against full armour. Need more headroom or Pierce Roofs.", all.get(0));
+            if (plan.escalated()) {
+                info("Raised burst heights to beat target armor: %s blocks.", formatHeights(plan.heights()));
             }
-            checkMaceDurability(all.size());
+            if (plan.pops() < wanted) {
+                warning("Only %d of %d totem(s) fit in one tick here; the target may survive at 1 HP. Need more headroom or Pierce Roofs.", plan.pops(), wanted);
+            } else if (!plan.kill()) {
+                warning("Popped %d totem(s), but the kill hit needs more headroom; the target may survive at 1 HP.", plan.pops());
+            }
+
+            checkMaceDurability(plan.heights().size());
             int sent = 0;
-            for (double h : all) {
-                if (tickPackets >= 19) break;
-                if (!attackOnce(target, h)) break;
-                sent++;
+            bypassBurst = true;
+            burstRoofPocket = usePocket;
+            burstBaseY = lastSentY;
+            try {
+                for (double h : plan.heights()) {
+                    if (tickPackets >= 19) break;
+                    if (!attackOnce(target, h)) break;
+                    sent++;
+                }
+            } finally {
+                bypassBurst = false;
+                burstRoofPocket = false;
             }
-            if (sent < all.size()) {
-                warning("Only %d of %d burst hits fit in one tick; reduce Totems To Pop or Height Step.", sent, all.size());
+            if (sent < plan.heights().size()) {
+                warning("Only %d of %d burst hits fit in one tick; reduce Height Step or free some headroom.", sent, plan.heights().size());
             }
             // A successful mace hit resets fall distance, but a rejected hit would not.
             // Nudge upward inside the same burst so the server never lands us with the
@@ -469,7 +512,10 @@ public class Smasher extends Module {
         // Attack from the player's own column: they already hit the target from here,
         // so it is within reach and needs no horizontal move through cave walls.
         double x = lastSentX, z = lastSentZ;
-        double attackY = lastSentY;
+        // During a burst every hit starts and ends at the same base Y. The planner's
+        // heights are absolute falls from that base, not increments from the previous
+        // hit, so a low-headroom landing must never move the reference point.
+        double attackY = bypassBurst ? burstBaseY : lastSentY;
         double worldTop = Combat.worldTop(mc) - 1;
         double requestedTop = Math.min(Math.min(attackY + height, worldTop), attackY + MAX_ONE_TICK_FALL);
         if (requestedTop <= attackY + 0.01) return false;
@@ -479,7 +525,23 @@ public class Smasher extends Module {
         boolean roofed = caveCeiling < worldTop - 0.01;
         double top;
 
-        if (roofed && pierceRoofs.get()) {
+        if (bypassBurst) {
+            if (burstRoofPocket) {
+                // The plan chose the interval [first air pocket, top of that pocket];
+                // never land back inside the cave or on the roof.
+                double aboveRoof = firstClearAbove(x, z, caveCeiling + 0.5, worldTop);
+                if (aboveRoof <= caveCeiling + 0.01 || aboveRoof > attackY + MAX_ONE_TICK_FALL) {
+                    return false;
+                }
+                top = highestClearY(x, z, aboveRoof, Math.min(requestedTop, worldTop));
+                if (top <= aboveRoof + 0.01) top = aboveRoof;
+            } else {
+                // Cave plan: stay below the ceiling. Piercing here would silently turn
+                // a short planned fall into the (much larger) pocket fall and collapse
+                // the following damage deltas.
+                top = Math.min(requestedTop, caveCeiling);
+            }
+        } else if (roofed && pierceRoofs.get()) {
             // First clear player position above the roof. The server validates the
             // destination box, not the straight path, so a vertical clipped move is
             // accepted when the destination is clear (Paper's moved-wrongly check only
@@ -505,7 +567,8 @@ public class Smasher extends Module {
         double landY = attackY;
         // Low headroom (common in caves / 1-block roofs): extend the fall by landing lower
         // than the start position when there is clear air below and we stay in attack reach.
-        if (fall < 30.0) {
+        // Never during a burst: the next planned delta is built on the full planned fall.
+        if (!bypassBurst && fall < 30.0) {
             double extraFloor = Math.max(target.getY() - 3.0, attackY - 12.0);
             double probe = attackY;
             while (probe - 0.5 >= extraFloor) {
@@ -519,7 +582,13 @@ public class Smasher extends Module {
                 fall = top - landY;
             }
         }
-        if (fall < 1.5) {
+        if (bypassBurst && Math.abs(fall - height) > 0.02) {
+            // The column cannot realize the planned fall (solid ceiling, rejected roof
+            // pocket, float drift). Abort the rest instead of sending a weaker chunk
+            // that the server would reject or that would fail to pop.
+            return false;
+        }
+        if (fall < 1.5 && !bypassBurst) {
             // No headroom at all (buried / 2-high tunnel): salvage a few blocks of fall
             // with tiny down packets toward/around the target.
             buildFallDistanceMicro(x, z, attackY, target.getY());
@@ -636,25 +705,100 @@ public class Smasher extends Module {
         return best;
     }
 
-    // The maximum fall distance this column can offer: the full requested height when the
-    // column is open or has a clear air pocket above the roof, otherwise the contiguous
-    // cave headroom (when Pierce Roofs is off or no pocket exists).
-    private double maxFallHeight(double attackY) {
-        if (mc.player == null || mc.level == null) return 0;
+    /**
+     * The two disjoint fall intervals this column can offer. A roofed column gives the
+     * contiguous cave fall {@code [0, caveFall]} and, when Pierce Roofs finds a pocket,
+     * the pocket fall {@code [pocketFall, pocketMaxFall]}. A fall between those two is
+     * impossible: the roof is in the way, so the planner must not aim there.
+     *
+     * <p>In open sky {@code caveFall == pocketMaxFall} and {@link #hasPocket()} is false.
+     */
+    private record BurstSpace(double caveFall, double pocketFall, double pocketMaxFall) {
+        double maxFall() {
+            return Math.max(caveFall, pocketMaxFall);
+        }
+
+        boolean hasPocket() {
+            return pocketMaxFall > caveFall + 0.01 && pocketFall > caveFall + 0.01;
+        }
+    }
+
+    private BurstSpace burstSpace(double attackY) {
+        if (mc.player == null || mc.level == null) return new BurstSpace(0, 0, 0);
         double x = lastSentX, z = lastSentZ;
         double worldTop = Combat.worldTop(mc) - 1;
-        double requestedTop = Math.min(Math.min(attackY + MAX_ATTACK_HEIGHT, worldTop), attackY + MAX_ONE_TICK_FALL);
-        if (requestedTop <= attackY + 0.01) return 0;
+        double requestedTop = Math.min(attackY + MAX_ONE_TICK_FALL, worldTop);
+        if (requestedTop <= attackY + 0.01) return new BurstSpace(0, 0, 0);
+
         double caveTop = highestClearY(x, z, attackY, worldTop);
-        if (caveTop >= worldTop - 0.01) return requestedTop - attackY;
-        if (!pierceRoofs.get()) return Math.max(0, Math.min(caveTop, requestedTop) - attackY);
-        double aboveRoof = firstClearAbove(x, z, caveTop + 0.5, worldTop);
-        if (aboveRoof > caveTop + 0.01 && aboveRoof <= attackY + MAX_ONE_TICK_FALL) {
-            double top = highestClearY(x, z, aboveRoof, Math.min(requestedTop, worldTop));
-            if (top <= aboveRoof + 0.01) top = aboveRoof;
-            return Math.max(0, top - attackY);
+        double caveFall = Math.max(0, Math.min(caveTop, requestedTop) - attackY);
+        // Open sky (or no roof piercing): the cave headroom is already the full fall.
+        if (caveTop >= worldTop - 0.01 || !pierceRoofs.get()) {
+            return new BurstSpace(caveFall, caveFall, caveFall);
         }
-        return Math.max(0, Math.min(caveTop, requestedTop) - attackY);
+
+        double aboveRoof = firstClearAbove(x, z, caveTop + 0.5, worldTop);
+        if (aboveRoof <= caveTop + 0.01 || aboveRoof > attackY + MAX_ONE_TICK_FALL) {
+            return new BurstSpace(caveFall, caveFall, caveFall);
+        }
+        double pocketTop = highestClearY(x, z, aboveRoof, Math.min(requestedTop, worldTop));
+        if (pocketTop <= aboveRoof + 0.01) pocketTop = aboveRoof;
+        double pocketFall = Math.max(0, aboveRoof - attackY);
+        double pocketMaxFall = Math.max(pocketFall, pocketTop - attackY);
+        return new BurstSpace(caveFall, pocketFall, pocketMaxFall);
+    }
+
+    // Prefer a plan that kills over one that only drains more; ties keep the first
+    // (cave) plan so an equally good pocket plan does not force a roof jump.
+    private static boolean better(BurstHeights.Plan candidate, BurstHeights.Plan current) {
+        if (candidate == null || candidate.heights().isEmpty()) return false;
+        if (current == null || current.heights().isEmpty()) return true;
+        if (candidate.kill() != current.kill()) return candidate.kill();
+        return candidate.pops() > current.pops();
+    }
+
+    // Target state for the damage math. Other players' equipment and enchantments are
+    // synced, but their inventory is not; pass the worst Protection the armor shows.
+    private BurstHeights.Profile targetProfile(LivingEntity t) {
+        double armor = t.getArmorValue();
+        double toughness = t.getAttributeValue(Attributes.ARMOR_TOUGHNESS);
+        double protection = 0;
+        for (EquipmentSlot slot : new EquipmentSlot[]{EquipmentSlot.HEAD, EquipmentSlot.CHEST,
+                EquipmentSlot.LEGS, EquipmentSlot.FEET}) {
+            ItemStack stack = t.getItemBySlot(slot);
+            if (stack.isEmpty()) continue;
+            var enchants = stack.getEnchantments();
+            for (var enchantment : enchants.keySet()) {
+                if (enchantment.is(Enchantments.PROTECTION)) {
+                    protection += enchants.getLevel(enchantment);
+                }
+            }
+        }
+        protection = Math.min(20.0, protection);
+
+        double resistance = 1.0;
+        MobEffectInstance effect = t.getEffect(MobEffects.RESISTANCE);
+        if (effect != null) {
+            resistance = Math.max(0.0, 1.0 - 0.2 * (effect.getAmplifier() + 1));
+        }
+        return new BurstHeights.Profile(t.getHealth(), t.getAbsorptionAmount(), armor, toughness,
+            protection, resistance, Math.max(BurstHeights.TRIGGER_RAW_FLOOR, triggerRaw));
+    }
+
+    private int visibleTotemCount(Player player) {
+        int count = 0;
+        if (player.getMainHandItem().is(Items.TOTEM_OF_UNDYING)) count++;
+        if (player.getOffhandItem().is(Items.TOTEM_OF_UNDYING)) count++;
+        return count;
+    }
+
+    private String formatHeights(List<Double> heights) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < heights.size(); i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(String.format(java.util.Locale.ROOT, "%.1f", heights.get(i)));
+        }
+        return sb.toString();
     }
 
     // First clear player position at or above fromY (used to find the air pocket just
@@ -735,6 +879,9 @@ public class Smasher extends Module {
         if (!damaged) {
             doReturn = originalPos != null;
             freeCooldown = 40; // ~2s of free movement after an unhittable attempt
+            if (totemBypass.get()) {
+                warning("Burst dealt no damage — the server rejected the moves/attacks or the target was invulnerable/out of reach.");
+            }
         }
 
         if (doReturn) {
@@ -835,11 +982,11 @@ public class Smasher extends Module {
     // Warn before the burst instead of snapping the mace mid-fight (Unbreaking, e.g. via
     // ItemGiver, divides the loss; Detect Totem + a sane Totems To Pop shrinks the burst).
     private void checkMaceDurability(int hits) {
-        if (hits < 10) return;
+        if (hits < 2) return;
         int left = maceDurabilityLeft();
         if (left == Integer.MAX_VALUE) return;
         if (left < hits) {
-            error("Mace has %d durability left but the burst needs ~%d hits — it may break! Lower Totems To Pop / enable Detect Totem, or add Unbreaking via ItemGiver.", left, hits);
+            error("Mace has %d durability left but the burst needs ~%d hits — it may break! Add Unbreaking via ItemGiver or replace the mace.", left, hits);
         }
     }
 

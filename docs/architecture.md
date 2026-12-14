@@ -24,7 +24,7 @@ To add a HUD element: it must extend Meteor's `HudElement`, not `Module`.
 |------|------|----------------|
 | `macekill/Config.java` | `record` | `(moveDistance, swingHand, autoTotem, syncClientPos, enableArmorDestroy, ignoreArmorValue, destroyHeights, killHeights)` — passed to `Combat.executeAttack` |
 | `macekill/Combat.java` | static util | `executeAttack`, `findVclipHole`, `vclipSafe`, `needsArmorDestroy`, `parseHeights`, `getVclipClearance`, `worldTop`, `totemBypassHeights`, dead `BypassRunner` |
-| `macekill/BurstHeights.java` | static util | Single-burst totem lists `SPREAD/LIST/INCREMENTAL` (`build`), pierce ceiling, 198 cap, strictly increasing |
+| `macekill/BurstHeights.java` | static util | Damage-aware single-burst planner `SPREAD/LIST/INCREMENTAL` (`plan`): target profile, mace/armor/Protection/Resistance math, minimum height per damage delta, 2 pops + kill cap, cave/pocket limits |
 | `macekill/Movement.java` | static util | `doTpTo`, `sendMovePacket`, `sendRotations`, `sendSlotPacket`, `attackEntity` |
 | `macekill/Inventory.java` | static util + static `lastMaceSwapSlot` | `switchToMace`, `switchBack`, `findTotemSlot`, `ensureTotem`, public `get/setSelectedSlot` access |
 | `macekill/Targeting.java` | static util | `findBestTarget(mc, range, filter, priority)`, `predictPosition`, `isSafeBlock` |
@@ -64,11 +64,20 @@ each successive mace hit must deal strictly more damage to beat `hurtResistantTi
 invuln, and the whole list must fire in **one tick / one smash** to beat enemy AutoTotem
 re-equip. Callers add `+3` margin (`Math.min(totems+3, MAX_TOTEM_HITS=198)`).
 
-`Smasher`'s totem-bypass path uses the same strictly-increasing single burst. The ascent
-pierces any roof (world top is the only limit), and `stepMoveDown` keeps every packet
-inside the move cap while skipping thin roofs so the descent does not reset fall. `Cave Safe`
-and `Sustained Drain` (and the `CaveBurst` planner + `caveBurstSimulation` proof) were
-removed 2026-11-25; there is no separate cave mode.
+`Smasher`'s totem-bypass path no longer uses the legacy integer list. Because the server's
+hurt-resistance branch applies only the difference between consecutive raw damage values,
+armor and Protection are applied to each *delta*: every burst hit must be a large enough raw
+jump that its post-mitigation chunk beats the next requirement (health + absorption for the
+opener, 1 HP + 8 absorption per totem afterwards). `BurstHeights.plan` estimates the target's
+armor, toughness, Protection EPF and Resistance, finds the lowest fall for each required delta,
+and limits the burst to 2 hand totems + 1 kill (3 hits) because AutoTotem cannot refill inside
+one tick. `Smasher` uses one fixed base Y for all hits, disables the low-headroom landing
+extension during the burst, and plans against two disjoint intervals: contiguous cave headroom
+`[0, caveFall]` and, with Pierce Roofs, the first clear pocket `[pocketFall, pocketMax]`.
+Heights below the lethal opener are treated as minimums and raised with a chat notice; if the
+available raw span cannot fit the requested pops + kill, it warns with the predicted result
+instead of firing a collapsed list. The ascent still pierces any roof (world top is the only
+limit) when the pocket interval is chosen.
 
 ### Inventory switching (all mace modules)
 
