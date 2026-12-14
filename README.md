@@ -11,7 +11,7 @@
 
 **Mace combat**
 - Smasher — teleports above and smashes down with the mace when YOU hit someone, no auto targeting
-- Totem bypass — single-tick burst (must land in one tick before AutoTotem re-equips). On Paper, movement packet/index limits cap it to ~180 blocks fall and 5 hits (4 totems + kill). Roof piercing uses a clear destination above the roof and falls back to cave headroom when rejected.
+- Totem bypass — damage-aware single-tick burst (must land in one tick before AutoTotem re-equips). Each hit is placed at the fall height whose post-armor/Protection damage delta beats the next totem; a target can use at most two hand totems, so the burst plans at most 2 pops + 1 kill (3 hits). On Paper the movement packet/index limits cap it to ~180 blocks of fall; roof piercing uses a verified air pocket above the roof and falls back to cave headroom when the pocket is rejected.
 - Blacklist — `.blacklist add/remove/dis/list` keeps a kill list (saved across restarts); while the module is on, listed players within range (default 60 blocks) get smashed with UltraAura's code
 - MaceBreakerPro — axe + mace combo that breaks shields
 - UltraAura — teleports to the player closest to your crosshair, smashes them and teleports back
