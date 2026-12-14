@@ -254,8 +254,8 @@
     packet index within the tick), and `allowedPlayerTicks` decremented per moving packet (reset by
     a zero-delta `StatusOnly` move packet; `ClientTickEndPacket` only clears per-tick position
     flags, not the packet count). Smasher plans heights against this budget (<=180 blocks fall,
-    <=5 hits = 4 totems + kill). The down packet returns to the tick-start position so its `d7`
-    is 0 and the speed cap does not block the fall-distance accumulation.
+    <=3 hits = 2 totems + kill; see #48). The down packet returns to the tick-start position so
+    its `d7` is 0 and the speed cap does not block the fall-distance accumulation.
 
     Roof piercing is destination-validated: the server checks the destination AABB, not the
     straight path, so a vertical move can land in a clear pocket above a roof. Stock Paper still
